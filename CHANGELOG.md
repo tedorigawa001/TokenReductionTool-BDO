@@ -5,6 +5,255 @@ All notable changes to Bushido (bdo) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.5] (2026-11-28)
+
+### Fixed
+
+- **`git show` output is smaller and says what it leaves out.**
+  - Each file is named once, as `path  +A -R` (or `old => new  +A -R`), with Git's exact
+    counts. Before, it was named in a separate stat block and again in the patch. Files cut
+    by the patch limits keep their counts. If the names cannot be matched, for example with
+    `--no-prefix`, a binary file or several commits, Git's own `--stat` is shown instead.
+  - A run of five or more unchanged lines between changes is shortened to the line nearest
+    each change and `... (N unchanged lines omitted)`. By default, a hunk edge keeps only the
+    line next to the change. An explicit `-U`, `--unified` or `-W` keeps the edges you asked
+    for.
+  - With `-U1` and similar options, each change was shown twice. It is now shown once.
+  - The `[full diff: …]` hint names the commits by full id and keeps every option but
+    `--output`, so it shows the same diff.
+- **`npm run test:coverage` hides passing file rows of a Vitest coverage run.** On a
+  successful run that bdo recognises, it hides the file rows whose tests all passed. The
+  coverage table, the summary, rows with skipped or todo tests, test output and diagnostics
+  all stay. A failed run, or output bdo does not recognise, gets the same npm filter as any
+  other script.
+
+## [0.51.4] (2026-11-28)
+
+### Fixed
+
+- **`npm test` hides the passing lines of Node's built-in test runner.** npm scripts that
+  run `node --test` printed one line per passing test, and the npm filter only removed
+  npm's own lines, so `npm test` saved about 1% of its tokens. When the output has the
+  runner's `ℹ tests N` summary, passing result lines and the headers of suites with
+  nothing left inside are now hidden, and counted in `[bdo] N passing test lines hidden`.
+  Failed tests and their suites, the failure details, the summary, SKIP and TODO lines,
+  and all other output stay. A failed run with no failed test is shown whole. `node --test`
+  run directly is not covered.
+- **`bdo gain` shows the savings without `bdo proxy`.** Proxy runs, which an agent uses to
+  get output unfiltered, count at 0% and pulled the total down: 32.3% overall against
+  58.7% for the commands bdo filtered. The summary now adds a `Without proxy:` line when
+  there are proxy runs, and the JSON summary adds `filtered_savings_pct`,
+  `proxy_commands` and `proxy_input`. The total is unchanged.
+- **`bdo proxy` does not count binary output as tokens.** Each stream is checked on its
+  own: one with a NUL byte or invalid UTF-8, such as `git archive`'s tar output, is left
+  out, while text on the other stream still counts. Output is still passed on byte for
+  byte, and the run is still recorded. Seven `git archive` runs had counted 1.76M tokens.
+
+## [0.51.3] (2026-11-28)
+
+### Security
+
+- **Under Grok Build, the hook no longer rewrites commands.** Grok Build runs the hooks in
+  `~/.claude/settings.json` and `~/.cursor/hooks.json`, so the hook from `bdo init -g`
+  rewrote commands there too. Grok then matched its own permission rules
+  (`~/.grok/config.toml`, `--deny`) against the rewritten `bdo …`, which they did not
+  cover. With `--deny "Bash(git status:*)"`, `git status` became `bdo git status` and
+  waited for approval instead of being denied. The hook cannot see `--deny`, so under
+  Grok it now leaves the command as written. Checked with Grok Build 1.0.92: the deny
+  rule applies again.
+
+### Changed
+
+- **Grok Build is listed as instructions-only.** Grok also reads `~/.claude/CLAUDE.md`, so
+  a model told to use bdo may write `bdo …` itself. Write Grok deny rules for both forms,
+  e.g. `Bash(git push --force:*)` and `Bash(bdo git push --force:*)`.
+
+## [0.51.2] (2026-11-23)
+
+Fixes from a review of the 0.51.1 fixes and an audit of the output parsers: more prefixes
+that hid a command from deny rules, and summaries that showed a failed run as a pass.
+
+### Security
+
+- **Other prefixes still hid a command from deny and ask rules.** 0.51.1 covered
+  `VAR=value`, `env` and `sudo`. The hook also looked past several other prefixes and
+  still rewrote the command after them:
+  - `command`, `exec`, `builtin`, `noglob` and `nocorrect`;
+  - a configured `transparent_prefixes` entry;
+  - git's global options, such as `git -C dir` and `--no-pager`.
+
+  With `Bash(*)` allowed and `Bash(git push --force:*)` denied, `command git push --force`
+  and `git -C . push --force` were allowed. The rules now see the same command the hook
+  rewrites.
+- **A failed vitest or jest run could be summarised as a pass.** bdo read the first test
+  report in the output, so JSON or a ` Tests N passed` line printed by a test was used
+  instead of the real result. It now reads the last one. If the run failed but the report
+  shows no failed test, bdo does not summarise it: it says so and shows the output.
+- **Built-in filters said "ok" for failed runs.** Messages such as `gcc: ok` and
+  "already installed" were printed whatever the exit code. A failed run now keeps its own
+  output, and the tool's error is shown when nothing else is left.
+- **Tee rotation could still delete a user's file** named like `1234567890_app.log` in a
+  shared `BDO_TEE_DIR`. Only files with bdo's random suffix are rotated now.
+- **The release workflow checks** now parse the workflow as YAML. They fail on any
+  expression pasted into a `run:` script, however it is written, and on any workflow-wide
+  write permission.
+- `url` is updated to 2.5.9 (RUSTSEC-2026-0592).
+
+### Fixed
+
+- `bdo vitest` and `bdo jest` crashed (exit 101, no output) when a report that followed
+  other text contained a non-ASCII character, such as `café.test.ts`.
+
+## [0.51.1] (2026-11-20)
+
+Fixes from a second security review of 0.51.0: a way around deny rules in the hook,
+git failures that looked like success, files bdo deleted or wrote that it should not
+have, and the release workflow.
+
+### Changed
+
+- **`bdo git add` with no arguments stages nothing, as git does.** Before, it ran
+  `git add .` and staged every untracked file, `.env` included. Use `git add -A` to
+  stage everything.
+
+### Security
+
+- **A prefix hid a command from deny and ask rules.** With `Bash(*)` allowed and
+  `Bash(git push --force:*)` denied, `FOO=1 git push --force`, `env git push --force`
+  and `sudo git push --force` were rewritten and allowed. The rules now also see the
+  command without the prefix.
+- **git failures looked like success.** `bdo git status` printed "Clean working tree"
+  and exited 0 when git failed for any reason other than "not a git repository", such
+  as a broken index. `git stash list`, `git stash show` and `git worktree list` did the
+  same. They now show git's error and exit with its code. `git worktree repair` and
+  `git worktree list --porcelain` ran a plain `list`; they now run as given.
+- **`bdo test --changed` passed file names as options.** A changed file named
+  `--deselect=a_test.py` or `--config=evil.ts` reached pytest, vitest or jest as an
+  option. Such paths now get a `./`.
+- **Tee rotation deleted the user's own logs.** With `BDO_TEE_DIR` pointing at a
+  directory of other `.log` files, the oldest by name were deleted. Only bdo's own tee
+  files are rotated now.
+- **`bdo learn --write-rules` could add lines to the rules file.** A recorded command
+  with a newline wrote lines of its own into `.claude/rules/cli-corrections.md`, which
+  every later session loads. Such rules are left out, and each command is fenced so a
+  backtick cannot end it.
+- **Secret variables without a prefix were not masked.** `SECRET_KEY=`, `TOKEN=`,
+  `PASSWORD=`, `API_KEY=` and `ACCESS_KEY=` were stored as they were in the history and
+  tee files.
+- **`bdo gain --history` printed escape sequences.** Control and text-direction
+  characters in stored commands are now shown escaped.
+- **Telemetry could include a user name.** For a program run by path, the passthrough
+  summary sent the full path. Only the file name is sent now. Telemetry is off unless
+  you opted in.
+- **Project filters were read twice.** The trust check hashed `.bdo/filters.toml`, then
+  the loader read it again, so a file swapped in between was loaded without being
+  trusted. The loader now uses the bytes that were hashed.
+- **The release workflow installed dist from an unverified script** in the jobs that
+  sign build attestations. It is now built from crates.io at a pinned version. The
+  workflow-wide token is read-only, the Homebrew tap token is no longer left on disk,
+  and tag names reach scripts through env.
+
+### Fixed
+
+- **`bdo go tool golangci-lint`** added a second `run` (`run ./...` became
+  `run --out-format=json run ./...`), linted when asked to `fmt`, and turned exit 1
+  (issues found) into 0. It now keeps the subcommand and the exit code, as
+  `bdo golangci-lint` does.
+- Links to the old repository name now point at `TokenReductionTool-BDO`.
+
+## [0.51.0] (2026-11-20)
+
+The hook now rewrites a command only when your permission rules decide it, so that a
+command never gets a weaker permission through bdo than your own rules would give it.
+This changes which commands bdo filters. The other changes fix how commands and
+repository files were run, read and written.
+
+### Changed
+
+- **The hook rewrites only commands that an allow or ask rule covers.** Before, it also
+  rewrote commands that no rule covered, and the agent then judged `bdo …` instead of
+  the command you wrote. A command that no rule covers is now left unchanged for the
+  agent to judge. To have a command filtered automatically, allow it, e.g.
+  `Bash(git status:*)`. If you have few allow rules, bdo will filter fewer commands
+  than before.
+- **The Copilot hook (VS Code and CLI) no longer rewrites commands.** The hook cannot
+  see Copilot's permission rules. The instructions file still asks Copilot to use `bdo`.
+- **`bdo run` and `bdo summary` pass several arguments as they are.** Before, the
+  arguments were joined and run through the shell. A single argument is still run as
+  a shell command, e.g. `bdo summary "make test | tail"`, and so is `bdo run -c`.
+
+### Security
+
+- **An ask rule was lost when the hook rewrote the command.** With `Bash(*)` allowed
+  and `Bash(git commit:*)` set to ask, `git commit` could run without a prompt. Claude
+  Code now gets an explicit `ask`. Gemini has no `ask` value, so there the command is
+  left unchanged for Gemini to confirm.
+- **A bare `Bash` rule was ignored.** With `"deny": ["Bash"]`, the hook still allowed
+  `git status`. A bare `Bash` rule now covers every command.
+- **`Bash(git push)` allowed `git push origin main`.** Claude Code reads a rule without
+  a wildcard as an exact match, and the hook now does the same for allow rules.
+- **The hook read the nearest `.claude/` settings instead of the project's.** A nested
+  package's allow rules replaced the project's ask rules. The hook now reads the
+  settings in `CLAUDE_PROJECT_DIR`.
+- **`bdo run` and `bdo summary` could run commands from file names.** A quoted file
+  name such as `a$(touch x).txt` became shell syntax again.
+- **The mypy fallback ran a repository's `mypy.py`.** When mypy is not installed, bdo
+  runs it as a Python module, and that put the working directory first on the module
+  path.
+- **The tsc, next, prisma and `bdo test --changed` fallbacks could download a package.**
+  When the tool is not installed, `npx` installs a package of that name without asking,
+  and a repository's `.npmrc` chooses the registry. They now use `npx --no-install`.
+- **`bdo trust` could report a filter that rewrites output as harmless.** Its risk
+  summary looked for words such as `replace` in the text, which TOML lets a file avoid,
+  e.g. with `"replace"`. The summary now reads the filters as they will be loaded
+  and lists what each one does. Control characters and text-direction characters are
+  shown escaped.
+- **dotnet wrote its build log and test results under guessable names in the shared
+  temp directory.** Another local user could plant fake test results, or read the build
+  log, which holds environment variables. Each run now uses its own private directory.
+
+## [0.50.9] (2026-11-19)
+
+Fixes for commands that ran, read or wrote files a repository controls, and for history
+and audit times off by the local time zone.
+
+### Security
+
+- **`bdo rspec`, `bdo rubocop` and `bdo rake` ran Bundler whenever a `Gemfile`
+  existed.** Bundler evaluates the `Gemfile` as Ruby code, so a repository could run
+  code from a command such as `rspec --version`. bdo now runs the command as given, and
+  keeps `bundle exec` only when you wrote it. To run in a bundle on purpose, use
+  `bundle exec bdo rspec …`.
+- **`gradle` and `mvn`, rewritten by the hook, ran the repository's `./gradlew` or
+  `./mvnw` instead.** The program you named is now the one that runs. Typing
+  `bdo gradlew` or `bdo mvn` yourself still uses the local wrapper when there is one.
+- **The hook read the project's Claude and Gemini settings with no limit.** A FIFO there
+  stalled every command, and a link to `/dev/zero` would fill memory. Settings files are
+  now read without waiting, only when they are regular files of at most 1 MiB. Linked
+  settings still apply. A settings file over 1 MiB is skipped like a malformed one, so
+  its deny rules do not apply either.
+- **`deps`, `map --changed`, `test-changed`, `format`, `stale` and `review` read
+  repository files through links, FIFOs and devices.** A link could copy a file from
+  outside the repository into their output. They now skip links, FIFOs and files over
+  1 MiB.
+- **`learn --write-rules` and project-level `init` and `init --uninstall` followed
+  links.** A link in `.claude/rules`, `.github`, `.pi` or similar could make them write
+  or delete files outside the project. They now refuse links and Windows junctions,
+  including in `--dry-run`. Global configuration may still be linked.
+- **rustix is updated to 1.1.6 for RUSTSEC-2026-0486.** bdo doesn't call the affected
+  functions.
+
+### Fixed
+
+- **`hook-audit --since N` counted entries by the wrong hours.** The hook wrote the
+  local time with no offset and compared it to UTC, so ahead of UTC older entries were
+  counted, and behind UTC recent ones were dropped. The hook now writes UTC. Entries from
+  0.50.8 and earlier are read as local time.
+- **The days since first use, sent with telemetry when it is enabled, were always 0.**
+- **`bdo npm add express` ran `npm run add express`.** 61 of npm's own commands and
+  aliases, such as `add` and `stage`, were taken as script names. All of npm 11.19.1's
+  commands and aliases now reach npm as given.
+
 ## [0.50.8] (2026-11-10)
 
 A security update for the bundled SQLite, and fixes for commands that ran a different

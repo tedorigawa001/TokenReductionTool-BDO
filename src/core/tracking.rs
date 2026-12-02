@@ -174,6 +174,10 @@ pub struct GainSummary {
     pub total_saved: usize,
     /// Average savings percentage across all commands
     pub avg_savings_pct: f64,
+    /// Commands run with `bdo proxy`, which never filters
+    pub proxy_commands: usize,
+    /// Input tokens of those commands (their output is the same)
+    pub proxy_input: usize,
     /// Total execution time across all commands (milliseconds)
     pub total_time_ms: u64,
     /// Average execution time per command (milliseconds)
@@ -182,6 +186,19 @@ pub struct GainSummary {
     pub by_command: Vec<(String, usize, usize, f64, u64)>,
     /// Last 30 days of activity: (date, saved_tokens)
     pub by_day: Vec<(String, usize)>,
+}
+
+impl GainSummary {
+    /// Savings across the commands bdo filtered, leaving out `bdo proxy`,
+    /// which an agent uses when it wants output unfiltered.
+    pub fn filtered_savings_pct(&self) -> f64 {
+        let input = self.total_input.saturating_sub(self.proxy_input);
+        if input > 0 {
+            (self.total_saved as f64 / input as f64) * 100.0
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Daily statistics for token savings and execution metrics.
@@ -680,10 +697,13 @@ impl Tracker {
         let mut total_time_ms = 0u64;
 
         let mut stmt = self.conn.prepare(
-            "SELECT input_tokens, output_tokens, saved_tokens, exec_time_ms
+            "SELECT input_tokens, output_tokens, saved_tokens, exec_time_ms,
+                    rtk_cmd LIKE 'bdo proxy %'
              FROM commands
              WHERE (?1 IS NULL OR project_path = ?1 OR project_path GLOB ?2)", // added: project filter
         )?;
+        let mut proxy_commands = 0usize;
+        let mut proxy_input = 0usize;
 
         let rows = stmt.query_map(params![project_exact, project_glob], |row| {
             // added: params
@@ -692,11 +712,16 @@ impl Tracker {
                 row.get::<_, i64>(1)? as usize,
                 row.get::<_, i64>(2)? as usize,
                 row.get::<_, i64>(3)? as u64,
+                row.get::<_, bool>(4)?,
             ))
         })?;
 
         for row in rows {
-            let (input, output, saved, time_ms) = row?;
+            let (input, output, saved, time_ms, is_proxy) = row?;
+            if is_proxy {
+                proxy_commands += 1;
+                proxy_input += input;
+            }
             total_commands += 1;
             total_input += input;
             total_output += output;
@@ -725,6 +750,8 @@ impl Tracker {
             total_output,
             total_saved,
             avg_savings_pct,
+            proxy_commands,
+            proxy_input,
             total_time_ms,
             avg_time_ms,
             by_command,
@@ -1160,12 +1187,24 @@ impl Tracker {
              WHERE input_tokens = 0 AND output_tokens = 0
              GROUP BY tool ORDER BY cnt DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        // Ask for every group: names that differ only in their directory merge
+        // below, and the limit applies after that.
+        let rows = stmt.query_map(params![-1i64], |row| {
             let cmd: String = row.get(0)?;
             let count: i64 = row.get(1)?;
             Ok((cmd, count))
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let mut merged: Vec<(String, i64)> = Vec::new();
+        for (tool, count) in rows.filter_map(|r| r.ok()) {
+            let label = passthrough_tool_label(&tool);
+            match merged.iter_mut().find(|(name, _)| *name == label) {
+                Some((_, total)) => *total += count,
+                None => merged.push((label, count)),
+            }
+        }
+        merged.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        merged.truncate(limit);
+        Ok(merged)
     }
 
     /// Count parse failures in the last 24 hours.
@@ -1666,9 +1705,25 @@ pub fn args_display(args: &[OsString]) -> String {
         .join(" ")
 }
 
+/// The program name alone: a passthrough can be run by path
+/// (`/Users/alice/proj/run.sh`), and the directory names the user.
+fn passthrough_tool_label(tool: &str) -> String {
+    tool.rsplit(['/', '\\']).next().unwrap_or(tool).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_passthrough_label_leaves_out_the_directory() {
+        assert_eq!(
+            passthrough_tool_label("/Users/alice/proj/run-secret.sh"),
+            "run-secret.sh"
+        );
+        assert_eq!(passthrough_tool_label(r"C:\Users\alice\x.exe"), "x.exe");
+        assert_eq!(passthrough_tool_label("make"), "make");
+    }
 
     // classify_agent — pure agent detection from env-var names
     fn keys(names: &[&str]) -> Vec<String> {

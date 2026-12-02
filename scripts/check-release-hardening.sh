@@ -7,6 +7,7 @@
 # this check that regression is invisible: the workflow keeps working, just
 # without the hardening. If this script fails after a legitimate regeneration,
 # re-apply the hardening rather than relaxing the check.
+# Requires Ruby with its Psych YAML parser.
 
 set -eu
 
@@ -97,6 +98,29 @@ if grep -qE 'dist build' "$WORKFLOW"; then
     fi
 else
     pass "no release build present"
+fi
+
+# 6. dist's own install step runs its installer with `curl | sh` / `irm | iex`
+#    from the build matrix, so check 2 cannot see it in this file.
+if grep -nF 'matrix.install_dist' "$WORKFLOW" >/dev/null; then
+    grep -nF 'matrix.install_dist' "$WORKFLOW" | sed 's/^/      /'
+    fail "dist is installed by the matrix's unverified installer script"
+else
+    pass "dist is not installed by an installer script"
+fi
+
+# 7. Checkout must not leave a token in .git/config for later steps.
+if grep -nE 'persist-credentials:[[:space:]]*true' "$WORKFLOW" >/dev/null; then
+    grep -nE 'persist-credentials:[[:space:]]*true' "$WORKFLOW" | sed 's/^/      /'
+    fail "a checkout keeps its token on disk"
+else
+    pass "no checkout keeps its token on disk"
+fi
+
+# 8–9. Inspect the parsed run scripts and require explicit read-only (or no)
+#      workflow-wide permissions. Jobs that need to write grant it per job.
+if ! ruby "$(dirname "$0")/check-workflow-policy.rb" "$WORKFLOW"; then
+    FAIL=1
 fi
 
 echo ""

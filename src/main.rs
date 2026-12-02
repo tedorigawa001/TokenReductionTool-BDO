@@ -343,7 +343,8 @@ enum Commands {
 
     /// Run command and show heuristic summary
     Summary {
-        /// Command to run and summarize
+        /// A program and its arguments, passed as they are; a single argument
+        /// is run as a shell command string
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -678,12 +679,13 @@ enum Commands {
         min_occurrences: usize,
     },
 
-    /// Execute a shell command via sh -c (raw, no filtering or tracking)
+    /// Execute a command (raw, no filtering or tracking)
     Run {
-        /// Command string to execute (use -c for shell-like invocation)
+        /// Shell command string, run with sh -c (cmd /C on Windows)
         #[arg(short = 'c', long = "command")]
         command: Option<String>,
-        /// Positional command arguments (alternative to -c)
+        /// A program and its arguments, passed as they are; a single
+        /// argument is run as a shell command string
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -749,6 +751,9 @@ enum Commands {
 
     /// Rake/Rails test with compact Minitest output (Ruby)
     Rake {
+        /// Original Ruby invocation selected before the hook rewrite
+        #[arg(long, hide = true, value_parser = clap::builder::PossibleValuesParser::new(rake_cmd::EXECUTABLES))]
+        bdo_executable: Option<String>,
         /// Rake arguments (e.g., test, test TEST=path/to/test.rb)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -756,6 +761,9 @@ enum Commands {
 
     /// RuboCop linter with compact output (Ruby)
     Rubocop {
+        /// Original Ruby invocation selected before the hook rewrite
+        #[arg(long, hide = true, value_parser = clap::builder::PossibleValuesParser::new(rubocop_cmd::EXECUTABLES))]
+        bdo_executable: Option<String>,
         /// RuboCop arguments (e.g., --auto-correct, -A)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -763,6 +771,9 @@ enum Commands {
 
     /// RSpec test runner with compact output (Rails/Ruby)
     Rspec {
+        /// Original Ruby invocation selected before the hook rewrite
+        #[arg(long, hide = true, value_parser = clap::builder::PossibleValuesParser::new(rspec_cmd::EXECUTABLES))]
+        bdo_executable: Option<String>,
         /// RSpec arguments (e.g., spec/models, --tag focus)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -798,6 +809,9 @@ enum Commands {
     /// Android Gradle wrapper with compact output (build, test, lint)
     #[command(name = "gradlew")]
     Gradlew {
+        /// Original executable selected before the hook rewrite
+        #[arg(long, hide = true, value_parser = clap::builder::PossibleValuesParser::new(gradlew_cmd::EXECUTABLES))]
+        bdo_executable: Option<String>,
         /// Gradle tasks and arguments (e.g., assembleDebug, testDebugUnitTest, lint, --info)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -806,6 +820,9 @@ enum Commands {
     /// Apache Maven wrapper with compact output (test, integration-test, compile, package, install, verify, deploy)
     #[command(name = "mvn")]
     Mvn {
+        /// Original executable selected before the hook rewrite
+        #[arg(long, hide = true, value_parser = clap::builder::PossibleValuesParser::new(mvn_cmd::EXECUTABLES))]
+        bdo_executable: Option<String>,
         /// Maven goals and arguments (e.g., clean install, -DskipTests test, -X)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -1232,6 +1249,45 @@ const BDO_META_COMMANDS: &[&str] = &[
     "rewrite",
 ];
 
+/// A rewritten JVM/Ruby invocation carries a leading invocation selector. Resolve
+/// it before native raw routing so private options never reach the real tool.
+/// Keep raw operands as OsString, including non-UTF-8 arguments on Unix.
+fn rewritten_tool_route(rest: &[OsString]) -> Option<core::raw::Route> {
+    let choices = match rest.first()?.to_str()? {
+        "gradlew" => gradlew_cmd::EXECUTABLES,
+        "mvn" => mvn_cmd::EXECUTABLES,
+        "rake" => rake_cmd::EXECUTABLES,
+        "rspec" => rspec_cmd::EXECUTABLES,
+        "rubocop" => rubocop_cmd::EXECUTABLES,
+        _ => return None,
+    };
+    let flag = rest.get(1)?.to_str()?;
+    let (name, start) = if flag == "--bdo-executable" {
+        (rest.get(2).and_then(|s| s.to_str()).unwrap_or(""), 3)
+    } else {
+        (flag.strip_prefix("--bdo-executable=")?, 2)
+    };
+    let Some(invocation) = choices.iter().copied().find(|candidate| *candidate == name) else {
+        // Let clap reject an invalid selector, never reinterpret it as a
+        // native tool invocation or fall back to repository discovery.
+        return Some(core::raw::Route::Normal);
+    };
+    let mut args = &rest[start..];
+    if args.first().is_some_and(|arg| arg == "--") {
+        args = &args[1..];
+    }
+    let (program, mut prefix) = if let Some(tool) = invocation.strip_prefix("bundle-exec-") {
+        ("bundle", vec![OsString::from("exec"), OsString::from(tool)])
+    } else {
+        (invocation, Vec::new())
+    };
+    prefix.extend_from_slice(args);
+    Some(core::raw::Route::Native {
+        program: program.into(),
+        args: prefix,
+    })
+}
+
 /// Raw mode (`--raw` / `BDO_RAW=1`), routed before clap. Returns the exit
 /// code when the command was exec'd natively; `None` means continue with the
 /// normal parse, with raw mode left active for the command to honor.
@@ -1247,8 +1303,10 @@ fn run_raw_if_requested() -> Result<Option<i32>> {
     core::raw::activate();
 
     let rest = &argv[globals.rest_start..];
-    let route = core::raw::route(rest, BDO_META_COMMANDS, |program| {
-        which::which(program).is_ok()
+    let route = rewritten_tool_route(rest).unwrap_or_else(|| {
+        core::raw::route(rest, BDO_META_COMMANDS, |program| {
+            which::which(program).is_ok()
+        })
     });
     match route {
         core::raw::Route::Native { program, args } => {
@@ -1299,6 +1357,13 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     // Bushido meta-commands should never fall back to raw execution.
     // e.g. `rtk gain --badtypo` should show Clap's error, not try to run `gain` from $PATH.
     if BDO_META_COMMANDS.contains(&args[0].as_str()) {
+        parse_error.exit();
+    }
+
+    // An invalid private invocation selector must fail closed, not run a native
+    // program with bdo's private arguments after a clap error.
+    let args_os: Vec<_> = args.iter().map(OsString::from).collect();
+    if rewritten_tool_route(&args_os).is_some() {
         parse_error.exit();
     }
 
@@ -1373,7 +1438,19 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
                     None
                 };
 
-                let filtered = core::toml_filter::apply_filter(filter, &combined_raw);
+                let filtered = core::toml_filter::apply_filter_for_run(
+                    filter,
+                    &combined_raw,
+                    output.status.success(),
+                );
+                // A failed run whose filtered text says nothing gets the
+                // tool's own words (its stderr) or its exit code.
+                let filtered = core::runner::with_failure_evidence(
+                    filtered,
+                    &stdout_raw,
+                    &stderr_raw,
+                    exit_code,
+                );
                 println!("{}", filtered);
                 if let Some(hint) = tee_hint {
                     println!("{}", hint);
@@ -2063,10 +2140,7 @@ fn run_cli() -> Result<i32> {
             KubectlCommands::Other(args) => container::run_kubectl_passthrough(&args, cli.verbose)?,
         },
 
-        Commands::Summary { command } => {
-            let cmd = command.join(" ");
-            summary::run(&cmd, cli.verbose)?
-        }
+        Commands::Summary { command } => summary::run(&command, cli.verbose)?,
 
         Commands::Grep {
             pattern,
@@ -2463,11 +2537,20 @@ fn run_cli() -> Result<i32> {
 
         Commands::Mypy { args } => mypy_cmd::run(&args, cli.verbose)?,
 
-        Commands::Rake { args } => rake_cmd::run(&args, cli.verbose)?,
+        Commands::Rake {
+            args,
+            bdo_executable,
+        } => rake_cmd::run(&args, cli.verbose, bdo_executable.as_deref())?,
 
-        Commands::Rubocop { args } => rubocop_cmd::run(&args, cli.verbose)?,
+        Commands::Rubocop {
+            args,
+            bdo_executable,
+        } => rubocop_cmd::run(&args, cli.verbose, bdo_executable.as_deref())?,
 
-        Commands::Rspec { args } => rspec_cmd::run(&args, cli.verbose)?,
+        Commands::Rspec {
+            args,
+            bdo_executable,
+        } => rspec_cmd::run(&args, cli.verbose, bdo_executable.as_deref())?,
 
         Commands::Pip { args } => pip_cmd::run(&args, cli.verbose)?,
 
@@ -2490,9 +2573,15 @@ fn run_cli() -> Result<i32> {
 
         Commands::GolangciLint { args } => golangci_cmd::run(&args, cli.verbose)?,
 
-        Commands::Gradlew { args } => gradlew_cmd::run(&args, cli.verbose)?,
+        Commands::Gradlew {
+            args,
+            bdo_executable,
+        } => gradlew_cmd::run(&args, cli.verbose, bdo_executable.as_deref())?,
 
-        Commands::Mvn { args } => mvn_cmd::run(&args, cli.verbose)?,
+        Commands::Mvn {
+            args,
+            bdo_executable,
+        } => mvn_cmd::run(&args, cli.verbose, bdo_executable.as_deref())?,
 
         Commands::HookAudit { since } => {
             hooks::hook_audit_cmd::run(since, cli.verbose)?;
@@ -2550,23 +2639,32 @@ fn run_cli() -> Result<i32> {
         }
 
         Commands::Run { command, args } => {
-            let raw = match command {
-                Some(c) => c,
-                None if !args.is_empty() => args.join(" "),
-                None => String::new(),
+            // `-c` or a single argument is a shell command string. Several
+            // arguments are passed as they are: joining them for the shell
+            // would turn a quoted `a$(cmd).txt` back into shell syntax.
+            let shell = match (&command, args.as_slice()) {
+                (Some(c), _) | (None, [c]) => Some(c.as_str()),
+                _ => None,
             };
-            if raw.trim().is_empty() {
-                0
-            } else {
-                use std::process::Command as ProcCommand;
-                let shell = if cfg!(windows) { "cmd" } else { "sh" };
-                let flag = if cfg!(windows) { "/C" } else { "-c" };
-                let status = ProcCommand::new(shell)
-                    .arg(flag)
-                    .arg(&raw)
-                    .status()
-                    .with_context(|| format!("Failed to execute: {}", raw))?;
-                status.code().unwrap_or(1)
+            let cmd = match (shell, args.as_slice()) {
+                (Some(c), _) if c.trim().is_empty() => None,
+                (Some(c), _) => Some(core::utils::shell_command(c)),
+                (None, [program, rest @ ..]) => {
+                    let mut c = core::utils::resolved_command(program);
+                    c.args(rest);
+                    Some(c)
+                }
+                (None, []) => None,
+            };
+            match cmd {
+                Some(mut cmd) => {
+                    let display = shell.map_or_else(|| args.join(" "), str::to_string);
+                    let status = cmd
+                        .status()
+                        .with_context(|| format!("Failed to execute: {display}"))?;
+                    status.code().unwrap_or(1)
+                }
+                None => 0,
             }
         }
 
@@ -2675,50 +2773,71 @@ fn run_cli() -> Result<i32> {
                 .take()
                 .context("Failed to capture child stderr")?;
 
-            const CAP: usize = 1_048_576;
-
-            let stdout_handle = thread::spawn(move || -> std::io::Result<Vec<u8>> {
-                let mut reader = stdout_pipe;
+            // Forward bytes verbatim and keep a bounded sample for accounting
+            // only if the complete stream is NUL-free UTF-8.
+            fn forward(
+                mut reader: impl Read,
+                mut write_chunk: impl FnMut(&[u8]) -> std::io::Result<()>,
+            ) -> std::io::Result<Vec<u8>> {
+                const CAP: usize = 1_048_576;
                 let mut captured = Vec::new();
-                let mut buf = [0u8; 8192];
+                let mut binary = false;
+                let mut pending = 0;
+                // Reserve room to carry up to three bytes of an unfinished
+                // UTF-8 character over to the next read.
+                let mut buf = [0u8; 8192 + 3];
 
                 loop {
-                    let count = reader.read(&mut buf)?;
+                    let count = reader.read(&mut buf[pending..])?;
                     if count == 0 {
                         break;
                     }
-                    if captured.len() < CAP {
-                        let take = count.min(CAP - captured.len());
-                        captured.extend_from_slice(&buf[..take]);
+                    let end = pending + count;
+                    let chunk = &buf[pending..end];
+                    write_chunk(chunk)?;
+                    if binary {
+                        continue;
                     }
-                    let mut out = std::io::stdout().lock();
-                    out.write_all(&buf[..count])?;
-                    out.flush()?;
+                    let take = count.min(CAP - captured.len());
+                    captured.extend_from_slice(&chunk[..take]);
+                    pending = 0;
+                    if chunk.contains(&0) {
+                        binary = true;
+                    } else if let Err(error) = std::str::from_utf8(&buf[..end]) {
+                        if error.error_len().is_some() {
+                            binary = true;
+                        } else {
+                            let start = error.valid_up_to();
+                            pending = end - start;
+                            buf.copy_within(start..end, 0);
+                        }
+                    }
                 }
 
+                if binary || pending != 0 {
+                    return Ok(Vec::new());
+                }
+                // The stream was valid, but the sample cap can split a character.
+                if let Err(error) = std::str::from_utf8(&captured) {
+                    captured.truncate(error.valid_up_to());
+                }
                 Ok(captured)
+            }
+
+            let stdout_handle = thread::spawn(move || {
+                forward(stdout_pipe, |chunk| {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(chunk)?;
+                    out.flush()
+                })
             });
 
-            let stderr_handle = thread::spawn(move || -> std::io::Result<Vec<u8>> {
-                let mut reader = stderr_pipe;
-                let mut captured = Vec::new();
-                let mut buf = [0u8; 8192];
-
-                loop {
-                    let count = reader.read(&mut buf)?;
-                    if count == 0 {
-                        break;
-                    }
-                    if captured.len() < CAP {
-                        let take = count.min(CAP - captured.len());
-                        captured.extend_from_slice(&buf[..take]);
-                    }
+            let stderr_handle = thread::spawn(move || {
+                forward(stderr_pipe, |chunk| {
                     let mut err = std::io::stderr().lock();
-                    err.write_all(&buf[..count])?;
-                    err.flush()?;
-                }
-
-                Ok(captured)
+                    err.write_all(chunk)?;
+                    err.flush()
+                })
             });
 
             let status = child
@@ -2728,24 +2847,18 @@ fn run_cli() -> Result<i32> {
                 .wait()
                 .context(format!("Failed waiting for command: {}", cmd_name))?;
 
-            let stdout_bytes = stdout_handle
+            let mut text_sample = stdout_handle
                 .join()
                 .map_err(|_| anyhow::anyhow!("stdout streaming thread panicked"))??;
-            let stderr_bytes = stderr_handle
-                .join()
-                .map_err(|_| anyhow::anyhow!("stderr streaming thread panicked"))??;
-
-            let stdout = String::from_utf8_lossy(&stdout_bytes);
-            let stderr = String::from_utf8_lossy(&stderr_bytes);
-            let full_output = format!("{}{}", stdout, stderr);
-
-            // Track usage (input = output since no filtering)
-            timer.track(
-                &format!("{} {}", cmd_name, cmd_args.join(" ")),
-                &format!("bdo proxy {} {}", cmd_name, cmd_args.join(" ")),
-                &full_output,
-                &full_output,
+            text_sample.extend(
+                stderr_handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("stderr streaming thread panicked"))??,
             );
+            let text_sample = String::from_utf8_lossy(&text_sample);
+            let original = format!("{} {}", cmd_name, cmd_args.join(" "));
+            let tracked = format!("bdo proxy {} {}", cmd_name, cmd_args.join(" "));
+            timer.track(&original, &tracked, &text_sample, &text_sample);
 
             core::utils::exit_code_from_status(&status, &cmd_name)
         }
@@ -2849,6 +2962,85 @@ mod tests {
     use clap::Parser;
     use std::cell::Cell;
 
+    #[cfg(unix)]
+    #[test]
+    fn test_jvm_raw_selector_preserves_non_utf8_operands() {
+        use std::os::unix::ffi::OsStringExt;
+        let operand = OsString::from_vec(vec![b'x', 0xff]);
+        for (subcommand, program) in [("gradlew", "./gradlew"), ("mvn", "./mvnw")] {
+            let args = vec![
+                subcommand.into(),
+                "--bdo-executable".into(),
+                program.into(),
+                "--".into(),
+                operand.clone(),
+            ];
+            assert_eq!(
+                rewritten_tool_route(&args),
+                Some(core::raw::Route::Native {
+                    program: program.into(),
+                    args: vec![operand.clone()]
+                })
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ruby_raw_selector_preserves_bundle_context_and_non_utf8_operands() {
+        use std::os::unix::ffi::OsStringExt;
+        let operand = OsString::from_vec(vec![b'x', 0xff]);
+        for tool in ["rubocop", "rspec", "rake"] {
+            let args = vec![
+                tool.into(),
+                format!("--bdo-executable=bundle-exec-{tool}").into(),
+                "--".into(),
+                operand.clone(),
+            ];
+            assert_eq!(
+                rewritten_tool_route(&args),
+                Some(core::raw::Route::Native {
+                    program: "bundle".into(),
+                    args: vec!["exec".into(), tool.into(), operand.clone()]
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn test_jvm_raw_selector_validates_both_option_forms() {
+        for (subcommand, program) in [("gradlew", "gradle"), ("mvn", "mvn")] {
+            let args: Vec<OsString> = [
+                subcommand.to_string(),
+                format!("--bdo-executable={program}"),
+                "--".into(),
+                "--".into(),
+                "--bdo-executable".into(),
+                "sh".into(),
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+            assert_eq!(
+                rewritten_tool_route(&args),
+                Some(core::raw::Route::Native {
+                    program: program.into(),
+                    args: vec!["--".into(), "--bdo-executable".into(), "sh".into()]
+                })
+            );
+            for tail in [
+                vec!["--bdo-executable"],
+                vec!["--bdo-executable", "sh"],
+                vec!["--bdo-executable=sh"],
+            ] {
+                let args: Vec<_> = std::iter::once(subcommand)
+                    .chain(tail)
+                    .map(OsString::from)
+                    .collect();
+                assert_eq!(rewritten_tool_route(&args), Some(core::raw::Route::Normal));
+            }
+        }
+    }
     fn sv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
     }

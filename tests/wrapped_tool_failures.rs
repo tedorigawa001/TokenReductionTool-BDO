@@ -146,6 +146,121 @@ fn shown(out: &Output) -> String {
     )
 }
 
+/// `output` has every line of `text` that the npm filter keeps, in order. The
+/// filter drops blank lines and npm's own lines (`npm WARN`, `npm notice`).
+fn assert_npm_filter_kept(output: &str, text: &str) {
+    let mut rest = output;
+    for line in text.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with("npm WARN") {
+            continue;
+        }
+        let at = rest
+            .find(line)
+            .unwrap_or_else(|| panic!("missing or out of order: {line:?}\n{output}"));
+        rest = &rest[at + line.len()..];
+    }
+    assert!(!output.contains("npm WARN"), "{output}");
+}
+
+const VITEST_COVERAGE: &str = "\
+ RUN  v4.1.12 /work
+      Coverage enabled with custom
+
+ ✓ |unit| tests/unit/all-pass.test.js (2 tests) 14ms
+   ✓ a slow passing test  321ms
+ ✓ |unit| tests/unit/partial.test.js (3 tests | 1 skipped) 20ms
+stdout | tests/unit/partial.test.js > emits diagnostics
+npm WARN keep this diagnostic
+text from the test
+
+ Test Files  2 passed (2)
+      Tests  4 passed | 1 skipped (5)
+ % Coverage report from custom
+File       | % Stmts | % Branch | % Funcs | % Lines | Uncovered Line #s
+All files  |  91.00  |    92.00 |   93.00 |   94.00 |
+sample.js  |  88.00  |    89.00 |   90.00 |   91.00 | 12-15
+JSON report written to /work/results.json";
+
+#[test]
+fn npm_coverage_only_hides_files_whose_tests_all_passed() {
+    let out = Env::new().bdo(
+        &["npm", "run", "test:coverage"],
+        0,
+        VITEST_COVERAGE,
+        "diagnostic on stderr",
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let output = shown(&out);
+    let expected =
+        VITEST_COVERAGE.replace(" ✓ |unit| tests/unit/all-pass.test.js (2 tests) 14ms\n", "");
+    assert!(output.contains(&expected), "{output}");
+    assert!(output.contains("diagnostic on stderr"), "{output}");
+    assert!(!output.contains("all-pass.test.js"), "{output}");
+}
+
+#[test]
+fn npm_coverage_keeps_pass_rows_and_diagnostics_when_the_runner_fails() {
+    let env = Env::new();
+    for diagnostic in [
+        "ERROR: Coverage for lines (70%) does not meet global threshold (80%)",
+        "AssertionError: expected 2 to be 4\nExpected: 4\nReceived: 2",
+    ] {
+        let out = env.bdo(
+            &["npm", "run", "test:coverage", "--", "--coverage"],
+            1,
+            VITEST_COVERAGE,
+            diagnostic,
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let output = shown(&out);
+        // A failed run gets the ordinary npm filter, which keeps the pass rows.
+        assert_npm_filter_kept(&output, VITEST_COVERAGE);
+        assert!(output.contains(diagnostic), "{output}");
+    }
+}
+
+#[test]
+fn npm_coverage_keeps_ambiguous_results_and_leaves_other_scripts_alone() {
+    let env = Env::new();
+    let ambiguous = VITEST_COVERAGE.replace(
+        "text from the test",
+        "text from the test\n ✓ |unit| diagnostic.test.js (1 test) 2ms",
+    );
+    let out = env.bdo(&["npm", "run", "test:coverage"], 0, &ambiguous, "");
+    assert!(out.status.success(), "{out:?}");
+    let output = shown(&out);
+    assert_npm_filter_kept(&output, &ambiguous);
+
+    let out = env.bdo(&["npm", "run", "test:unit"], 0, VITEST_COVERAGE, "");
+    assert!(out.status.success(), "{out:?}");
+    let output = shown(&out);
+    assert!(output.contains("all-pass.test.js"), "{output}");
+}
+
+#[test]
+fn npm_coverage_that_is_not_vitest_still_gets_the_npm_filter() {
+    // `node --test --experimental-test-coverage`, as some projects name it.
+    let node_coverage = "\
+> app@1.0.0 test:coverage
+> node --test --experimental-test-coverage
+
+✔ adds (0.3ms)
+✔ subtracts (0.2ms)
+ℹ tests 2
+ℹ pass 2
+ℹ fail 0
+ℹ start of coverage report
+ℹ all files | 100.00 | 100.00 | 100.00
+ℹ end of coverage report";
+    let out = Env::new().bdo(&["npm", "run", "test:coverage"], 0, node_coverage, "");
+    assert!(out.status.success(), "{out:?}");
+    let output = shown(&out);
+    assert!(!output.contains("✔ adds"), "{output}");
+    assert!(!output.contains("> app@1.0.0"), "{output}");
+    assert!(output.contains("2 passing test lines hidden"), "{output}");
+    assert!(output.contains("ℹ all files | 100.00"), "{output}");
+}
+
 #[test]
 fn every_tool_gets_its_arguments_and_keeps_its_exit_code() {
     let env = Env::new();
@@ -328,4 +443,69 @@ fn findings_keep_the_exit_code_that_reports_them() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let out = env.bdo(&["golangci-lint", "run"], 1, "", "");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+fn vitest_json(passed: usize, failed: usize, name: &str) -> String {
+    let status = if failed > 0 { "failed" } else { "passed" };
+    format!(
+        r#"{{"numTotalTests":{t},"numPassedTests":{passed},"numFailedTests":{failed},"numPendingTests":0,"testResults":[{{"name":"{name}","assertionResults":[{{"fullName":"t","status":"{status}","failureMessages":[]}}]}}]}}"#,
+        t = passed + failed
+    )
+}
+
+/// A test can print anything; the reporter's own result is the last JSON.
+#[test]
+fn a_test_cannot_print_its_way_to_a_passing_summary() {
+    let env = Env::new();
+    let stdout = format!(
+        "{}\n{}",
+        vitest_json(5, 0, "spoof.test.ts"),
+        vitest_json(0, 1, "real.test.ts")
+    );
+    let out = env.bdo(&["vitest", "run"], 1, &stdout, "");
+    let text = shown(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(!text.contains("FAIL (0)"), "{text}");
+    assert!(text.contains("FAIL (1)"), "{text}");
+}
+
+#[test]
+fn non_ascii_text_in_the_report_does_not_crash_the_summary() {
+    let env = Env::new();
+    let stdout = format!("> pnpm vitest\n{}", vitest_json(0, 1, "café€.test.ts"));
+    let out = env.bdo(&["vitest", "run"], 1, &stdout, "");
+    let text = shown(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(!text.contains("panicked"), "{text}");
+    assert!(text.contains("FAIL (1)"), "{text}");
+}
+
+/// When the summary found no failure but the run failed, the summary is not
+/// what happened.
+#[test]
+fn a_failed_run_is_never_summarised_as_passing() {
+    let env = Env::new();
+    let out = env.bdo(&["vitest", "run"], 1, " Tests  7 passed (7)", "");
+    let text = shown(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(!text.contains("FAIL (0)"), "{text}");
+}
+
+/// A declarative filter's "ok" is for a run that worked.
+#[test]
+fn a_filter_does_not_report_ok_for_a_failed_run() {
+    let env = Env::new();
+    let gcc = env.root.join("bin/gcc");
+    fs::write(&gcc, STANDIN).unwrap();
+    fs::set_permissions(&gcc, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = env.bdo(
+        &["gcc", "foo.c"],
+        1,
+        "",
+        "foo.c:1:1: error: unknown type name x",
+    );
+    let text = shown(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(!text.contains("gcc: ok"), "{text}");
+    assert!(text.contains("unknown type name"), "{text}");
 }

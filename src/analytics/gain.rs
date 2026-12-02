@@ -110,6 +110,17 @@ pub fn run(
                 summary.avg_savings_pct
             ),
         );
+        if summary.proxy_commands > 0 {
+            print_kpi(
+                "Without proxy",
+                format!(
+                    "{:.1}% ({} bdo proxy commands, {} tokens, not filtered)",
+                    summary.filtered_savings_pct(),
+                    summary.proxy_commands,
+                    format_tokens(summary.proxy_input)
+                ),
+            );
+        }
         print_kpi(
             "Total exec time",
             format!(
@@ -374,6 +385,8 @@ fn truncate_for_column(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
+    // Stored commands came from agents and repositories.
+    let text = &crate::core::display_helpers::terminal_text(text, false);
     let char_count = text.chars().count();
     if char_count <= width {
         return format!("{:<width$}", text, width = width);
@@ -532,6 +545,10 @@ struct ExportSummary {
     total_output: usize,
     total_saved: usize,
     avg_savings_pct: f64,
+    /// `avg_savings_pct` leaving out `bdo proxy` commands.
+    filtered_savings_pct: f64,
+    proxy_commands: usize,
+    proxy_input: usize,
     total_time_ms: u64,
     avg_time_ms: u64,
 }
@@ -555,6 +572,9 @@ fn export_json(
             total_output: summary.total_output,
             total_saved: summary.total_saved,
             avg_savings_pct: summary.avg_savings_pct,
+            filtered_savings_pct: summary.filtered_savings_pct(),
+            proxy_commands: summary.proxy_commands,
+            proxy_input: summary.proxy_input,
             total_time_ms: summary.total_time_ms,
             avg_time_ms: summary.avg_time_ms,
         },
@@ -799,4 +819,20 @@ fn confirm_reset() -> Result<bool> {
         .context("Failed to read confirmation")?;
 
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::truncate_for_column;
+
+    #[test]
+    fn stored_commands_cannot_send_terminal_escapes() {
+        // Commands come from agents and repositories; `ESC[2J` would clear
+        // the screen when `bdo gain --history` prints them.
+        for width in [5, 40] {
+            let cell = truncate_for_column("bdo [ \u{1b}[2J \u{202e}x ]", width);
+            assert!(!cell.contains('\u{1b}'), "{cell:?}");
+            assert!(!cell.contains('\u{202e}'), "{cell:?}");
+        }
+    }
 }

@@ -1,6 +1,8 @@
 use super::constants::{CLAUDE_DIR, CURSOR_DIR, GEMINI_DIR, SETTINGS_JSON, SETTINGS_LOCAL_JSON};
+use crate::core::bounded_read::{read_text, Links};
 use crate::core::stream::exec_capture;
 use crate::discover::lexer::{canonicalize_segment, split_for_permissions, CanonicalSegment};
+use crate::discover::registry::routed_command;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -40,15 +42,63 @@ pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
         Host::Cursor => load_cursor_rules(),
         Host::Gemini => load_gemini_rules(),
     };
-    check_command_with_rules(cmd, &deny_rules, &ask_rules, &allow_rules)
+    // Claude Code reads `Bash(git push)` as exactly `git push`; Cursor's and
+    // Gemini's rules without a wildcard are prefixes.
+    let allow_match = match host {
+        Host::Claude => AllowMatch::Exact,
+        Host::Cursor | Host::Gemini => AllowMatch::Prefix,
+    };
+    // The rewriter looks past the user's transparent prefixes, so the rules
+    // must see past them too.
+    let transparent_prefixes = crate::core::config::Config::load()
+        .map(|c| c.hooks.transparent_prefixes)
+        .unwrap_or_default();
+    check_command_with_rules_matching(
+        cmd,
+        &deny_rules,
+        &ask_rules,
+        &allow_rules,
+        allow_match,
+        &transparent_prefixes,
+    )
+}
+
+/// How an allow rule without a wildcard matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AllowMatch {
+    /// `git push` allows `git push` only.
+    Exact,
+    /// `git push` allows `git push` and `git push origin main`.
+    Prefix,
 }
 
 /// Internal implementation allowing tests to inject rules without file I/O.
+#[cfg(test)]
 pub(crate) fn check_command_with_rules(
     cmd: &str,
     deny_rules: &[String],
     ask_rules: &[String],
     allow_rules: &[String],
+) -> PermissionVerdict {
+    check_command_with_rules_matching(
+        cmd,
+        deny_rules,
+        ask_rules,
+        allow_rules,
+        AllowMatch::Prefix,
+        &[],
+    )
+}
+
+/// Deny and ask rules without a wildcard always match as prefixes: reading
+/// them wider than the host does only adds a prompt.
+pub(crate) fn check_command_with_rules_matching(
+    cmd: &str,
+    deny_rules: &[String],
+    ask_rules: &[String],
+    allow_rules: &[String],
+    allow_match: AllowMatch,
+    transparent_prefixes: &[String],
 ) -> PermissionVerdict {
     // Judge what bash will run: `--for\<newline>ce` is `--force`.
     let cmd = &*crate::discover::lexer::remove_line_continuations(cmd);
@@ -58,15 +108,27 @@ pub(crate) fn check_command_with_rules(
     // the shell will read it: `"--force"`, `--fo''rce`, `push  --force`.
     let canonical: Vec<CanonicalSegment> =
         segments.iter().map(|s| canonicalize_segment(s)).collect();
+    // `FOO=1 git push`, `command git push` and `git -C . push` run `git push`,
+    // and the rewriter routes them as `git push`, so deny and ask rules judge
+    // that command too.
+    let routed: Vec<String> = segments
+        .iter()
+        .map(|s| routed_command(s, transparent_prefixes))
+        .collect();
+    let inner: Vec<CanonicalSegment> = routed.iter().map(|s| canonicalize_segment(s)).collect();
+    let restricted_by = |i: usize, rules: &[String]| {
+        rules.iter().any(|pattern| {
+            command_matches_pattern(&segments[i], pattern)
+                || command_matches_pattern(&canonical[i].text, pattern)
+                || command_matches_pattern(&routed[i], pattern)
+                || command_matches_pattern(&inner[i].text, pattern)
+        })
+    };
 
     // Deny takes highest priority and pre-empts every other construct.
-    for (segment, canon) in segments.iter().zip(&canonical) {
-        for pattern in deny_rules {
-            if command_matches_pattern(segment, pattern)
-                || command_matches_pattern(&canon.text, pattern)
-            {
-                return PermissionVerdict::Deny;
-            }
+    for i in 0..segments.len() {
+        if restricted_by(i, deny_rules) {
+            return PermissionVerdict::Deny;
         }
     }
 
@@ -82,32 +144,24 @@ pub(crate) fn check_command_with_rules(
     let mut all_segments_allowed = true;
     let mut saw_segment = false;
 
-    for (segment, canon) in segments.iter().zip(&canonical) {
+    for (i, ((segment, canon), inner)) in segments.iter().zip(&canonical).zip(&inner).enumerate() {
         if segment.is_empty() {
             continue;
         }
         saw_segment = true;
 
         // Ask — if any segment matches an ask rule, the final verdict is Ask.
-        if !any_ask {
-            for pattern in ask_rules {
-                if command_matches_pattern(segment, pattern)
-                    || command_matches_pattern(&canon.text, pattern)
-                {
-                    any_ask = true;
-                    break;
-                }
-            }
+        if !any_ask && restricted_by(i, ask_rules) {
+            any_ask = true;
         }
 
         // An expansion's value is unknown until it runs: `git push $X`,
         // `git push {--force,}`. If a deny or ask rule concerns this command,
         // it cannot be ruled out, so a person decides.
-        if canon.has_expansion
-            && deny_rules
-                .iter()
-                .chain(ask_rules)
-                .any(|rule| rule_concerns_command(rule, canon))
+        if (canon.has_expansion || inner.has_expansion)
+            && deny_rules.iter().chain(ask_rules).any(|rule| {
+                rule_concerns_command(rule, canon) || rule_concerns_command(rule, inner)
+            })
         {
             any_ask = true;
         }
@@ -115,9 +169,13 @@ pub(crate) fn check_command_with_rules(
         // Allow — every non-empty segment must match an allow rule independently.
         // As soon as one segment fails to match, the entire chain loses Allow status.
         if all_segments_allowed {
-            let matched = allow_rules
-                .iter()
-                .any(|pattern| command_matches_pattern(segment, pattern));
+            let matched = allow_rules.iter().any(|pattern| {
+                if allow_match == AllowMatch::Exact && !pattern.contains('*') {
+                    segment == pattern
+                } else {
+                    command_matches_pattern(segment, pattern)
+                }
+            });
             if !matched {
                 all_segments_allowed = false;
             }
@@ -159,7 +217,9 @@ fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut allow_rules = Vec::new();
 
     for path in get_settings_paths() {
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        // Linked settings are a normal setup; FIFOs, devices and oversized
+        // files are skipped like malformed ones.
+        let Some(content) = read_text(&path, Links::Follow) else {
             continue;
         };
         let Ok(json) = serde_json::from_str::<Value>(&content) else {
@@ -183,14 +243,17 @@ fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
 
 /// Extract Bash-scoped patterns from a JSON array and append them to `target`.
 ///
-/// Only rules with a `Bash(...)` prefix are kept. Non-Bash rules (e.g. `Read(...)`) are ignored.
+/// Only `Bash(...)` rules and a bare `Bash`, which covers every command, are
+/// kept. Non-Bash rules (e.g. `Read(...)`) are ignored.
 fn append_bash_rules(rules_value: Option<&Value>, target: &mut Vec<String>) {
     let Some(arr) = rules_value.and_then(|v| v.as_array()) else {
         return;
     };
     for rule in arr {
         if let Some(s) = rule.as_str() {
-            if s.starts_with("Bash(") {
+            if s == "Bash" {
+                target.push("*".to_string());
+            } else if s.starts_with("Bash(") {
                 target.push(extract_bash_pattern(s).to_string());
             }
         }
@@ -201,7 +264,7 @@ fn append_bash_rules(rules_value: Option<&Value>, target: &mut Vec<String>) {
 fn get_settings_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
-    if let Some(root) = find_project_root() {
+    if let Some(root) = claude_project_dir().or_else(find_project_root) {
         paths.push(root.join(CLAUDE_DIR).join(SETTINGS_JSON));
         paths.push(root.join(CLAUDE_DIR).join(SETTINGS_LOCAL_JSON));
     }
@@ -214,7 +277,7 @@ fn get_settings_paths() -> Vec<PathBuf> {
 }
 
 fn read_json(path: &std::path::Path) -> Option<Value> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = read_text(path, Links::Follow)?;
     match serde_json::from_str::<Value>(&content) {
         Ok(v) => Some(v),
         Err(_) => {
@@ -309,6 +372,14 @@ fn load_gemini_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
         append_wrapped_rules(tools.get("confirmationRequired"), &shells, &mut ask);
     }
     (deny, ask, allow)
+}
+
+/// The project directory Claude Code started in, which it passes to hooks.
+/// Its settings are the ones Claude Code applies; a `.claude/` nearer to the
+/// working directory (a vendored package, a nested repository) is not.
+fn claude_project_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("CLAUDE_PROJECT_DIR")?);
+    (dir.is_absolute() && dir.is_dir()).then_some(dir)
 }
 
 /// Locate the project root by walking up from CWD looking for `.claude/`.

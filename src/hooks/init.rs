@@ -1,5 +1,6 @@
 //! Sets up Bushido hooks so AI coding agents automatically route commands through Bushido.
 
+use crate::core::utils::ensure_project_path_safe;
 use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::fs;
@@ -34,7 +35,7 @@ const BDO_SLIM_CODEX: &str = include_str!("../../hooks/codex/bdo-awareness.md");
 /// Template written by `bdo init` when no filters.toml exists yet.
 const FILTERS_TEMPLATE: &str = r#"# Project-local Bushido filters — commit this file with your repo.
 # Filters here override user-global and built-in filters.
-# Docs: https://github.com/tedorigawa001/TokenReductionTool#custom-filters
+# Docs: https://github.com/tedorigawa001/TokenReductionTool-BDO#custom-filters
 schema_version = 1
 
 # Example: suppress build noise from a custom tool
@@ -50,7 +51,7 @@ schema_version = 1
 /// Template for user-global filters (~/.config/bdo/filters.toml).
 const FILTERS_GLOBAL_TEMPLATE: &str = r#"# User-global Bushido filters — apply to all your projects.
 # Project-local .bdo/filters.toml takes precedence over these.
-# Docs: https://github.com/tedorigawa001/TokenReductionTool#custom-filters
+# Docs: https://github.com/tedorigawa001/TokenReductionTool-BDO#custom-filters
 schema_version = 1
 
 # Example: suppress noise from a tool you use everywhere
@@ -383,52 +384,6 @@ fn write_if_changed(path: &Path, content: &str, name: &str, ctx: InitContext) ->
     }
 }
 
-/// Reject repository-controlled symlinks before a project-scoped write.
-/// Global user configuration deliberately retains its existing symlink behavior.
-fn ensure_project_path_safe(base: &Path, target: &Path) -> Result<()> {
-    let base = if base.is_absolute() {
-        base.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(base)
-    };
-    let target = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        base.join(target)
-    };
-    let relative = target.strip_prefix(&base).with_context(|| {
-        format!(
-            "Refusing project write outside {}: {}",
-            base.display(),
-            target.display()
-        )
-    })?;
-
-    let mut current = base;
-    for component in relative.components() {
-        use std::path::Component;
-        match component {
-            Component::Normal(part) => current.push(part),
-            Component::CurDir => continue,
-            _ => anyhow::bail!("Refusing non-local project path: {}", target.display()),
-        }
-        match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                anyhow::bail!(
-                    "Refusing project write through symlink: {}",
-                    current.display()
-                )
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err).with_context(|| format!("Failed to inspect {}", current.display()))
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Resolve the final write target: if `path` is a symlink, follow it so
 /// the atomic rename lands on the real file and the symlink is preserved.
 fn resolve_atomic_target(path: &Path) -> PathBuf {
@@ -651,10 +606,10 @@ fn prompt_telemetry_consent() -> Result<()> {
     eprintln!();
     eprintln!("  What:    command names (not arguments), token savings, OS, version");
     eprintln!("  Why:     prioritize filter development for the most-used commands");
-    eprintln!("  Who:     Bushido (github.com/tedorigawa001/TokenReductionTool)");
+    eprintln!("  Who:     Bushido (github.com/tedorigawa001/TokenReductionTool-BDO)");
     eprintln!("  Rights:  disable anytime with `bdo telemetry disable`,");
     eprintln!("           request erasure with `bdo telemetry forget`");
-    eprintln!("  Details: https://github.com/tedorigawa001/TokenReductionTool/blob/main/docs/TELEMETRY.md");
+    eprintln!("  Details: https://github.com/tedorigawa001/TokenReductionTool-BDO/blob/main/docs/TELEMETRY.md");
     eprintln!();
     eprint!("Enable anonymous telemetry? [y/N] ");
 
@@ -1658,20 +1613,23 @@ fn remove_dir_if_empty(dir: Option<&Path>) {
 
 /// Agents whose rules live in the current project, and which `-g` does not change.
 pub fn uninstall_project_rules(agent: &str, ctx: InitContext) -> Result<()> {
-    let removed = match agent {
-        "cline" => remove_appended_rules(Path::new(".clinerules"), CLINE_RULES, ctx)?,
-        "windsurf" => remove_appended_rules(Path::new(".windsurfrules"), WINDSURF_RULES, ctx)?,
-        "kilocode" => remove_named_rules(
-            Path::new(".kilocode/rules/bdo-rules.md"),
-            KILOCODE_RULES,
-            ctx,
-        )?,
-        "antigravity" => remove_named_rules(
-            Path::new(".agents/rules/antigravity-bdo-rules.md"),
+    let (path, rules, named) = match agent {
+        "cline" => (".clinerules", CLINE_RULES, false),
+        "windsurf" => (".windsurfrules", WINDSURF_RULES, false),
+        "kilocode" => (".kilocode/rules/bdo-rules.md", KILOCODE_RULES, true),
+        "antigravity" => (
+            ".agents/rules/antigravity-bdo-rules.md",
             ANTIGRAVITY_RULES,
-            ctx,
-        )?,
+            true,
+        ),
         other => anyhow::bail!("No project rules to remove for {other}"),
+    };
+    let path = Path::new(path);
+    ensure_project_path_safe(Path::new("."), path)?;
+    let removed = if named {
+        remove_named_rules(path, rules, ctx)?
+    } else {
+        remove_appended_rules(path, rules, ctx)?
     };
     match (removed, ctx.dry_run) {
         (true, false) => println!("Bushido uninstalled ({agent}): rules removed from this project"),
@@ -2922,6 +2880,9 @@ fn ensure_pi_extensions_dir(parent: &Path, name: &str, ctx: InitContext) -> Resu
 fn uninstall_pi(global: bool, ctx: InitContext) -> Result<()> {
     let InitContext { verbose, dry_run } = ctx;
     let plugin_path = pi_plugin_path_for_scope(global)?;
+    if !global {
+        ensure_project_path_safe(Path::new("."), &plugin_path)?;
+    }
     let mut removed: Vec<String> = Vec::new();
 
     if plugin_path.exists() {
@@ -2974,6 +2935,7 @@ pub fn run_pi_mode(global: bool, ctx: InitContext) -> Result<()> {
         path
     } else {
         let path = pi_plugin_path_for_scope(false)?;
+        ensure_project_path_safe(Path::new("."), &path)?;
         if let Some(parent) = path.parent() {
             ensure_pi_extensions_dir(parent, "local Pi extensions directory", ctx)?;
         }
@@ -3789,7 +3751,7 @@ fn patch_gemini_settings(
     if patch_mode == PatchMode::Skip {
         println!(
             "\nManual setup needed: add Bushido hook to {}\n\
-             See: https://github.com/tedorigawa001/TokenReductionTool#gemini-cli",
+             See: https://github.com/tedorigawa001/TokenReductionTool-BDO#gemini-cli",
             settings_path.display()
         );
         return Ok(());
@@ -4110,8 +4072,8 @@ fn run_copilot_at(base: &Path, ctx: InitContext) -> Result<()> {
         println!("\nGitHub Copilot integration installed (project-scoped).\n");
         println!("  Hook config:    {}", hook_path.display());
         println!("  Instructions:   {}", instructions_path.display());
-        println!("\n  Works with VS Code Copilot Chat (transparent rewrite)");
-        println!("  and Copilot CLI (deny-with-suggestion).");
+        println!("\n  VS Code Copilot Chat and Copilot CLI evaluate the original command.");
+        println!("  The hook does not automatically rewrite Copilot commands.");
         println!("\n  Restart your IDE or Copilot CLI session to activate.\n");
     }
 
@@ -4153,6 +4115,10 @@ fn uninstall_copilot_at(base: &Path, ctx: InitContext) -> Result<Vec<String>> {
     let mut removed = Vec::new();
 
     let hook_path = github_dir.join(HOOKS_SUBDIR).join(COPILOT_HOOK_FILE);
+    let instructions_path = github_dir.join(COPILOT_INSTRUCTIONS_FILE);
+    // Preflight every project path before deleting even the first artifact.
+    ensure_project_path_safe(base, &hook_path)?;
+    ensure_project_path_safe(base, &instructions_path)?;
     if hook_path.exists() {
         if dry_run {
             println!(
@@ -4168,7 +4134,6 @@ fn uninstall_copilot_at(base: &Path, ctx: InitContext) -> Result<Vec<String>> {
         removed.push(format!("Hook config: {}", hook_path.display()));
     }
 
-    let instructions_path = github_dir.join(COPILOT_INSTRUCTIONS_FILE);
     if remove_block_from_file(&instructions_path, ctx)? {
         removed.push(format!(
             "{}: removed bdo-instructions block",

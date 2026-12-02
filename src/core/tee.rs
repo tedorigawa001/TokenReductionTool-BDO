@@ -54,6 +54,31 @@ fn get_tee_dir(config: &Config) -> Option<(PathBuf, PathSource)> {
     dirs::data_local_dir().map(|d| (d.join(BDO_DATA_DIR).join("tee"), PathSource::Default))
 }
 
+/// A name bdo gives its tee files: `<epoch ns>_<slug>_<16 hex digits>.log`.
+/// The random suffix is what tells them apart from the user's own logs in a
+/// shared `BDO_TEE_DIR`; rotation must never delete those.
+fn is_tee_file_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".log") else {
+        return false;
+    };
+    let Some((epoch, rest)) = stem.split_once('_') else {
+        return false;
+    };
+    let Some((slug, nonce)) = rest.rsplit_once('_') else {
+        return false;
+    };
+    epoch.len() >= 10
+        && epoch.bytes().all(|b| b.is_ascii_digit())
+        && !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && nonce.len() == 16
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Rotate old tee files: keep only the last `max_files`, delete oldest.
 fn cleanup_old_files(dir: &std::path::Path, max_files: usize) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
@@ -61,7 +86,7 @@ fn cleanup_old_files(dir: &std::path::Path, max_files: usize) {
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "log"))
+        .filter(|e| is_tee_file_name(&e.file_name().to_string_lossy()))
         .collect();
 
     if entries.len() <= max_files {
@@ -630,7 +655,7 @@ mod tests {
 
         // Create 25 .log files
         for i in 0..25 {
-            let filename = format!("{:010}_{}.log", 1000000 + i, "test");
+            let filename = format!("{:010}_{}_{:016x}.log", 1000000 + i, "test", i);
             fs::write(dir.join(&filename), "content").unwrap();
         }
 
@@ -641,14 +666,47 @@ mod tests {
 
         // Oldest 5 should be removed
         for i in 0..5 {
-            let filename = format!("{:010}_{}.log", 1000000 + i, "test");
+            let filename = format!("{:010}_{}_{:016x}.log", 1000000 + i, "test", i);
             assert!(!dir.join(&filename).exists());
         }
         // Newest 20 should remain
         for i in 5..25 {
-            let filename = format!("{:010}_{}.log", 1000000 + i, "test");
+            let filename = format!("{:010}_{}_{:016x}.log", 1000000 + i, "test", i);
             assert!(dir.join(&filename).exists());
         }
+    }
+
+    #[test]
+    fn test_cleanup_leaves_files_bdo_did_not_write() {
+        // BDO_TEE_DIR may point at a directory the user keeps other logs in.
+        let tmpdir = tempfile::tempdir().unwrap();
+        let dir = tmpdir.path();
+        for i in 0..25 {
+            fs::write(dir.join(format!("{:03}-build.log", i)), "mine").unwrap();
+        }
+        // Shaped like bdo's names, but without the random suffix bdo adds.
+        fs::write(dir.join("1234567890_app.log"), "mine").unwrap();
+        fs::write(dir.join("1000000000000000000_app.log"), "mine").unwrap();
+        for i in 0..3 {
+            let name = format!(
+                "{}_cargo_test_{:016x}.log",
+                1_700_000_000_000_000_000u64 + i,
+                i
+            );
+            fs::write(dir.join(name), "tee").unwrap();
+        }
+        cleanup_old_files(dir, 2);
+        for i in 0..25 {
+            assert!(dir.join(format!("{:03}-build.log", i)).exists(), "{i}");
+        }
+        assert!(dir.join("1234567890_app.log").exists());
+        assert!(dir.join("1000000000000000000_app.log").exists());
+        let tee_left = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("17"))
+            .count();
+        assert_eq!(tee_left, 2);
     }
 
     #[test]

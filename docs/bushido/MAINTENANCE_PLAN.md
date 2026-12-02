@@ -310,6 +310,86 @@ bump コミット（`Cargo.toml` / `Cargo.lock` / CHANGELOG / README のバー�
   `trusted_at` と同じ書き出しを使う。`ecosystem_mix` の 90 日の区切りは SQLite の `datetime()`
   （空白区切り）と比べるので、ちょうど 90 日前の日の記録は時刻によらず含まれる。
 
+### 2026-11-19 — `bdo npm` の別名
+
+- **`run` の別名**（ユーザーのコミット `5d7d3e9`）: `bdo npm run-script`、`rum`、`urn` に `run` を足し、
+  一覧を出すはずが同名のスクリプトを実行していた。`x`（`exec`）も同じ。
+- **ほかのコマンドと別名**: 一覧にない名前はスクリプト名として `run` が付く。`bdo npm add express`
+  が `npm run add express`、`bdo npm stage approve` が `npm run stage approve` になっていた。npm 11.19.1
+  の `lib/utils/cmd-list.js` のコマンド 72 個と別名 57 個をすべて一覧に入れ、テストで全部を確かめる。
+  フックの書き換えが作るのは `run` と `exec` の形だけなので、直接打ったときにだけ起きていた。
+- **未対応**: npm の新しい版でコマンドが増えたら、一覧を手で更新する。`golangci-lint` の一覧は実物と
+  比べていない（この環境にない）。
+
+### 2026-11-19 — リポジトリのファイルの読み方（リンク、FIFO、大きさ）
+
+- **ユーザーのコミット**: `learn --write-rules` と `init` のプロジェクト内の書き込み・削除がリンクを
+  たどらない。`stale` と `review` は、リンク、FIFO、1 MiB を超えるファイルを読まない（`read_repo_text`）。
+- **同じ種類の残り**: フックは、コマンドのたびにプロジェクトの `.claude/settings.json` と
+  `settings.local.json`（Gemini の設定も）を上限なしで読んでいた。FIFO で止まったままになることを確認
+  した。`/dev/zero` へのリンクなら git で配れる。`deps`、`map --changed`、`test-changed` の
+  `package.json`、`format` の `pyproject.toml` も同じで、リンクの先の外のファイルも読んでいた。
+- **直し方**: `src/core/bounded_read.rs` に読み方をまとめた。開くときに待たず、通常のファイルで
+  1 MiB 以下だけを読む。フックの設定はリンクをたどる（設定をリンクで置くのは普通の使い方）。
+  リポジトリのファイルはリンクをたどらない。`read_repo_text` もこれを使う。
+- **未対応**: 1 MiB を超えるフックの設定は、壊れた設定と同じく読み飛ばす（その中の deny も効かない）。
+  `bdo read` や `bdo json` など、人がファイルを指定するコマンドは対象外。
+
+### 2026-11-20 — フックの許可の判定を Claude Code と揃える
+
+コードの脆弱性の点検（3 つの範囲に分けて調べ、指摘は本物の bdo で再現）で見つかった 4 件。
+- **確認ルールが書き換えで消える**: ask に当たっても判定を付けずに `bdo …` に書き換えていたため、
+  ホストは書き換え後の文字列に自分のルールを当てていた（`allow: Bash(*)` なら確認なしで実行）。
+  ask に当たったときは Claude Code に `"ask"` を明示する。`ask` の値がない Gemini と Copilot CLI
+  では書き換えずにホストの確認に任せる。どのルールにも当たらないとき（Default）は従来どおり
+  判定なしで書き換えていたが、現在のネイティブフックでは元の入力をホストに渡す。
+  Copilot CLI / VS Code も、許可ルールを取得できないため自動書き換えを行わない。
+- **括弧なしの `Bash` を読んでいなかった**: `deny: ["Bash"]` でも `git status` を allow にしていた。
+  全コマンドに当たる `*` として読む。
+- **`Bash(git push)` を前方一致にしていた**: Claude Code では完全一致なので、Claude の allow だけ
+  完全一致にする。deny/ask は前方一致のまま（広く読んでも確認が増えるだけ）。Cursor と Gemini
+  の規則は元々前方一致。
+- **一番近い `.claude/` を読んでいた**: 下のフォルダー（vendored パッケージなど）の `.claude/` の
+  allow が効き、プロジェクトの ask が効かなかった。Claude Code がフックに渡す
+  `CLAUDE_PROJECT_DIR` を使う（ない場合は従来どおり上へたどる）。
+- **未確認**: Claude Code が判定なしの `updatedInput` に自分のルールを当てるか、フックの allow と
+  settings の deny がぶつかったときの扱い。どちらの扱いでも安全な側に倒した。
+- テスト: `tests/hook_permission_parity.rs`（修正前は 5 件失敗）。
+
+### 2026-11-20 — 頼まれたものを、渡された引数のまま実行する
+
+コードの脆弱性の点検で見つかった実行まわりの 3 件（本物の bdo で再現）。
+- **`summary` と `run` が引数をシェルで読み直していた**: 引数を空白でつないで `sh -c` に渡していたため、
+  引用符で守った `'a$(touch x).txt'` が再びシェルの構文になった（リポジトリのファイル名からコマンド実行）。
+  引数が 2 つ以上なら、そのまま渡す。1 つならこれまでどおりシェルのコマンド文字列（`bdo summary "a | b"`）。
+- **mypy がないときの `python3 -m mypy` がリポジトリの `mypy.py` を実行した**: `-m` は作業ディレクトリを
+  モジュールの探索先の先頭に置く。`-P` は Python 3.11 以降なので、`-c` で探索先の先頭を消してから
+  `runpy` で起動する（引数と終了コードは `-m` と同じ）。pytest の `python -m pytest` は変えていない
+  （テストの実行はもともとリポジトリのコード（conftest.py など）を動かす）。
+- **tsc・next・prisma がないときの `npx` がパッケージをダウンロードし得た**: 端末につながっていない npx は
+  確認なしでインストールし、レジストリはリポジトリの `.npmrc` で変えられる。`npx --no-install --` にして
+  インストール済みのものだけを動かす（lint・prettier・playwright と同じ）。`bdo test --changed` の
+  vitest・jest も同じ。`bdo npx …` は打たれた npx をそのまま動かすので変えていない。
+- テスト: `tests/exec_argument_identity.rs`（修正前は 4 件失敗）。
+
+### 2026-11-20 — `bdo trust` のリスクの要約、dotnet の一時ファイル
+
+コードの脆弱性の点検の残り 2 件。
+- **`bdo trust` の要約が文字列の照合だった**: `[filters.` と `replace` と `match_output` の文字列を探していたため、
+  TOML のキーを `"\u0072eplace"`、見出しを `[ filters . x ]` と書くと「Filters: 0」「No high-risk patterns
+  detected.」と出たまま、出力を書き換えるフィルターが信頼された（本物の bdo で再現）。読み込みと同じ解釈で
+  フィルターごとに、replace・match_output・keep/strip_lines_matching・head/tail/max_lines・on_empty を
+  列挙する。読めないファイルは「適用されない」と出す。ファイルの中身はこれまでどおり全文を表示する。
+  元のファイルの表示と、TOML の解析結果・エラーを表示する際は制御文字を可視化する。
+  行の末尾を削る truncate_lines_at と、標準エラーも処理する filter_stderr も要約に出す。
+- **dotnet の一時ファイルの名前が予測できた**: 共有の一時ディレクトリに、時刻・PID・連番の名前で binlog・
+  テスト結果のディレクトリ・format のレポートを作っていた。ほかのローカルユーザーが先に作れば、偽の `.trx`
+  が要約に混ざり、置かれた binlog のファイルに MSBuild のログ（環境変数を含む）が書かれる。実行ごとに
+  0700 のディレクトリ（`tempfile`）を作り、その中に置く。終わると消える。`tempfile` の既定は umask に
+  従う 0755 なので、権限は明示した。dotnet がないので実機では試していない。
+- **未対応**: `bdo trust` は確認なしで信頼を記録する。プロンプトの注入でエージェントが `bdo trust` を
+  打てば、そのまま信頼される（ホストの許可の確認は受ける）。
+
 ### 2026-11-18 — `chrono` から `jiff` 1.0 へ
 
 - **置き換え**: 時刻の取得、書き出し、読み取り、ローカル時刻の表示を `src/core/time.rs` にまとめ、
@@ -320,8 +400,8 @@ bump コミット（`Cargo.toml` / `Cargo.lock` / CHANGELOG / README のバー�
   は除外なしで通る。
 - **速さと大きさ**（リリースビルド、60 回の中央値）: `hook claude`（監査ログあり）9.5 → 7.4 ms、
   `gain --history` 5.7 → 3.8 ms。バイナリは 7.86 → 8.16 MB（+3.8%）。
-- **マージ待ち**: `jiff` 1.0.0 は 2026-11-15、1.0.1 は 11-18 公開。出て 2 週間たつ 12 月初めまで待ち、
-  そのときの最新の 1.0.x に上げてから PR を出す。
+- **マージ**: `jiff` 1.0.0 は 2026-11-15、1.0.1 は 11-18 公開。2 週間待ち、2026-12-02 に 1.0.3
+  （11-24 公開）へ上げた。同じ日に出た 1.1.0 は、出たばかりなので見送った。
 
 ## 次の作業候補（リリースはペンディング）
 
@@ -895,3 +975,98 @@ GNU Wget 1.25 とローカルサーバーで 46 + 13 パターンを実物と比
   ので、シェル経由で実行されるなら動かない可能性がある（未確認）。インストール時の `settings.json` の
   `.bak` は作らない。
 
+
+### 2026-11-20 — 前置きでの deny のすり抜け、git の失敗の取りこぼし
+
+0.51.0 のあとのコード点検で見つかった問題のうち、フックとコマンド実行のもの。
+- **前置きで deny・ask ルールをすり抜けた**: `FOO=1 git push --force`・`env …`・`sudo …` は、書き換えでは前置きを
+  外して `git push --force` として扱うのに、deny と ask の照合では外していなかった。`deny: Bash(git push --force:*)`
+  があっても `FOO=1 bdo git push --force` に書き換えて `allow` を返していた（本物の bdo で再現）。照合でも同じ
+  前置きを外した形を見る。
+- **`bdo git add` を引数なしで実行すると全部ステージした**: 本物の git は何も追加しないのに `.` を足していたため、
+  `.env` のような未追跡のファイルまで追加された。引数はそのまま渡す。
+- **git の失敗が空の結果に見えた**: `git status` は「not a git repository」以外の失敗（壊れた index など）で
+  「Clean working tree」と出して 0 で終わっていた。`git stash list`・`git stash show`・`git worktree list` も同じ。
+  git のエラーと終了コードをそのまま返す。`git worktree repair` や `list --porcelain` は、何も知らせずに
+  素の `list` になっていたので、`list` 以外はそのまま実行する。
+- **`bdo test --changed` でファイル名がオプションになった**: `--deselect=a_test.py` や `--config=evil.ts` という
+  名前のファイルが pytest・vitest・jest にオプションとして渡っていた。`-` で始まるパスには `./` を付ける。
+
+### 2026-11-20 — ローカルのファイル、記録、表示
+
+同じ点検で見つかった、ファイルと出力まわりの問題。
+- **tee のローテーションがユーザーの `.log` を消した**: tee のディレクトリにある `*.log` を、名前順に古いものから
+  消していた。`BDO_TEE_DIR` が自分のログのディレクトリを指していると `001-build.log` などが消えた（再現）。
+  bdo が付ける名前（`<epoch>_<slug>[_<nonce>].log`）のファイルだけをローテーションする。
+- **`bdo learn --write-rules` が記録のコマンドをそのまま書いた**: 改行を含むコマンドで、以後のセッションが毎回
+  読み込む `.claude/rules/cli-corrections.md` に行を足せた。制御文字を含むルールは書かず、コマンドは中の
+  バッククォートより長い囲みで書く。
+- **前置きのない秘密の変数名がマスクされなかった**: `SECRET_KEY=`・`TOKEN=`・`PASSWORD=` などが履歴と tee に
+  そのまま残った。
+- **`bdo gain --history` がエスケープシーケンスを表示した**: `bdo trust` と同じ方法でエスケープする
+  （`display_helpers::terminal_text` に移した）。
+- **テレメトリーに passthrough のフルパスが入った**: ユーザー名を含むことがあるので、ファイル名だけを送る。
+- **信頼チェックとフィルターの読み込みでファイルを 2 回読んでいた**: ハッシュを計算したのと同じ中身を読み込む。
+- **`bdo go tool golangci-lint`**: `run` が二重になり、`fmt` が lint になっていた。終了コード 1（指摘あり）を
+  0 にしていたので、`bdo golangci-lint` と同じくそのまま返す。
+
+### 2026-11-20 — リリースのワークフロー
+
+同じ点検で見つかった、CI と配布まわりの問題。
+- **build ジョブが cargo-dist のインストーラーを確認なしで実行していた**: dist の matrix の install コマンドは
+  インストーラーをネットワークからシェルに流し込む。attestation に署名できるジョブなので、差し替えられると
+  正規の証明付きの改ざんバイナリができる。`plan` と同じく `cargo install cargo-dist --locked` にした。
+- **全ジョブに `contents: write`**: 既定を読み取りにし、リリースを作る `host` だけ write にした。
+- **tap のトークンが `brew` の実行中もディスクに残った**: `persist-credentials: false` にし、最後の `git push` にだけ渡す。
+- **タグ名を `run:` に埋め込んでいた**: `env:` 経由で渡す。
+- `check-release-hardening.sh` が上の 4 つを検出する。Dependabot で actions の SHA の更新を月 1 回提案させる。
+- 古いリポジトリ名の URL を `-BDO` に置き換えた。
+- 次のリリースで初めて試されるもの: `plan` が読み取りの権限で `dist host --steps=create` を実行できるか、
+  tap への push の新しい認証。
+
+### 2026-11-22 — `command`・`exec` や git のオプションでの deny のすり抜け、tee の名前の判定
+
+#84〜#86 の修正を見直す点検で見つかったもの。
+- **`command` や `exec` を前に付けると deny・ask ルールをすり抜けた**: #84 では `VAR=value`・`env`・`sudo` だけを
+  外して照合していたが、書き換えは `command`・`exec`・`builtin`・`noglob`・`nocorrect` と、設定の
+  `transparent_prefixes` も外してから書き換える。git のグローバルオプション（`git -C . push --force`、
+  `--no-pager`）も同じ。`Bash(*)` を許可し `Bash(git push --force:*)` を deny にしても `allow` で書き換えていた
+  （本物の bdo で再現）。書き換えが見るのと同じコマンド（`routed_command`）を deny・ask ルールでも照合する。
+- **tee の名前の判定がゆるかった**: `1234567890_app.log` のようなユーザーのファイルも bdo のものとして消えた。
+  bdo が付ける 16 桁の乱数の接尾辞があるものだけをローテーションする。接尾辞を付ける前の古い形式の tee
+  ファイルは消えずに残る。
+
+### 2026-11-22 — テスト結果とフィルターの表示
+
+パーサーと組み込みフィルターの点検で見つかったもの。どれも、失敗した実行を bdo の表示が成功のように見せていた。
+- **vitest・jest が非 ASCII の結果で panic した**: JSON の前に文字があり、JSON に多バイト文字（`café.test.ts`、`€`）が
+  あると、文字数をバイト位置として使っていたため panic して出力が消えた（終了コード 101）。バイト位置で探す。
+- **テストが出力した JSON が要約になった**: 最初の `"numTotalTests"` を使っていたので、テストが先に出した JSON が
+  本物の結果より優先された。テストランナーの結果は最後に出るので、最後のものを使う。
+- **テキストでの読み取りが、テストが出力した ` Tests N passed` 行を拾った**: 最後の行を使う。終了コードが失敗なのに
+  結果に失敗が 1 件もないときは要約を出さず、その旨と出力を表示する。
+- **TOML フィルターが失敗した実行に「ok」と出した**: `on_empty` と `match_output` の決まった文言（`gcc: ok`、
+  "already installed"）は成功した実行にだけ使う。表示が空になるときは、ツール自身のエラーを出す。
+
+### 2026-11-22 — ハードニングのチェックの見逃し
+
+#86 で足した `check-release-hardening.sh` のチェックの抜け。
+- **1 行の `run:` に埋め込まれた式を見逃した**: `- run: echo "${{ github.ref_name }}"` を普通の `KEY: 値` の行として
+  扱っていた。またタグ名とイベントの値しか見ていなかった。
+- **`permissions: write-all` や `{ contents: write }` を見逃した**。
+- 行の見た目で判定するのをやめ、`scripts/check-workflow-policy.rb` で YAML として読む。`run:` の値に `${{ }}` が
+  あれば書き方によらず失敗、全体の権限は読み取りだけと明示されていること（`read-all`・`{}`・`read`/`none` だけ）
+  を求める。重複キー・マージ・タグ・エイリアス・壊れた YAML も失敗にする。`test-check-release-hardening.sh` で
+  チェック自体を CI でテストする。チェックの実行には Ruby が要る。
+- release.yml の `${{ matrix.dist_args }}` は env 経由にし、何も実行していなかった「Install dependencies」の
+  ステップは削った。`DIST_ARGS` の受け渡しは次のリリースで初めて試される。
+
+### 2026-11-28 — Grok Build では書き換えない
+
+Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と `~/.cursor/hooks.json` のフックも実行する。
+`bdo init -g` で入れた `bdo hook claude` が Grok から呼ばれ、`git status` を `bdo git status` に書き換えていた
+（Grok のログ `hook allowed … updated_input=true` で確認）。Grok は自分の権限ルール（`~/.grok/config.toml`、
+`--deny`）を書き換えたあとのコマンドに当てはめるので、`--deny "Bash(git status:*)"` が `bdo git status` に当たらず、
+拒否ではなく承認待ちになった。`--deny` はフックから見えないので、Grok からの呼び出し（`GROK_HOOK_EVENT`、または
+`hookEventName` が `pre_tool_use`）では Claude・Cursor のフックとも書き換えない。Grok の対応は指示ファイルだけになる。
+モデルが自分で `bdo …` と書いた場合も Grok の deny ルールは当たらないので、ドキュメントに両方の形で書くよう記した。

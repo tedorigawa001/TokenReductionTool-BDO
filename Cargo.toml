@@ -1,6 +1,6 @@
 [package]
 name = "bushido"
-version = "0.50.8"
+version = "0.51.5"
 edition = "2021"
 rust-version = "1.91"
 authors = ["Patrick Szymkowiak"]
@@ -40,7 +40,7 @@ flate2 = "1.0"
 quick-xml = "0.41"
 which = "8"
 automod = "1"
-jiff = "1.0.1"
+jiff = "1.0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

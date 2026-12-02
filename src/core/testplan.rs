@@ -18,6 +18,7 @@
 //! live. `display` strings are for human-readable logging only and are never
 //! parsed or executed.
 
+use crate::core::bounded_read::{read_text, Links};
 use crate::core::changes::{rust_test_targets, Change};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -139,7 +140,7 @@ pub fn python_test_cmd(changes: &[Change]) -> Option<(Vec<String>, String)> {
             continue;
         }
         if is_python_test_file(&c.path) {
-            test_files.insert(c.path.clone());
+            test_files.insert(as_path_arg(&c.path));
         } else {
             let stem = c
                 .path
@@ -174,6 +175,16 @@ pub fn python_test_cmd(changes: &[Change]) -> Option<(Vec<String>, String)> {
     Some((args, display))
 }
 
+/// A repository path as a command argument: a name such as `--config=x.ts`
+/// gets a `./` so the runner reads it as a file, not an option.
+fn as_path_arg(path: &str) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_string()
+    }
+}
+
 /// A test file by pytest's discovery conventions: `test_*.py`, `*_test.py`, or
 /// any file under a `test`/`tests` directory.
 fn is_python_test_file(path: &str) -> bool {
@@ -193,26 +204,24 @@ pub fn js_test_cmd(changes: &[Change], root: &Path) -> Option<(String, Vec<Strin
             continue;
         }
         if JS_EXTS.iter().any(|e| c.path.ends_with(e)) {
-            files.insert(c.path.clone());
+            files.insert(as_path_arg(&c.path));
         }
     }
     if files.is_empty() {
         return None;
     }
-    let (mut args, prefix) = match js_runner(root) {
+    let (args, prefix) = match js_runner(root) {
+        // `--no-install`: never download a runner that is not installed.
         JsRunner::Jest => (
-            vec!["jest".to_string(), "--findRelatedTests".to_string()],
+            &["--no-install", "--", "jest", "--findRelatedTests"][..],
             "npx jest --findRelatedTests",
         ),
         JsRunner::Vitest => (
-            vec![
-                "vitest".to_string(),
-                "related".to_string(),
-                "--run".to_string(),
-            ],
+            &["--no-install", "--", "vitest", "related", "--run"][..],
             "npx vitest related --run",
         ),
     };
+    let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     args.extend(files.iter().cloned());
     let display = format!("{prefix} {}", display_join(&files));
     Some(("npx".to_string(), args, display))
@@ -227,7 +236,7 @@ enum JsRunner {
 /// and vitest is not; vitest otherwise (the modern default, also used when
 /// `package.json` is missing or names neither).
 fn js_runner(root: &Path) -> JsRunner {
-    let pkg = std::fs::read_to_string(root.join("package.json")).unwrap_or_default();
+    let pkg = read_text(&root.join("package.json"), Links::Refuse).unwrap_or_default();
     let names = |name: &str| pkg.contains(&format!("\"{name}\""));
     if names("jest") && !names("vitest") {
         JsRunner::Jest
@@ -240,11 +249,84 @@ fn js_runner(root: &Path) -> JsRunner {
 mod tests {
     use super::*;
 
+    /// `f` must return within 5 seconds: a FIFO would block a plain read.
+    #[cfg(unix)]
+    fn within_5s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("blocked on a repository file")
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_js_runner_ignores_package_json_fifos_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        mkfifo(&root.join("package.json"));
+        let fifo_root = root.clone();
+        assert!(matches!(
+            within_5s(move || js_runner(&fifo_root)),
+            JsRunner::Vitest
+        ));
+
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("package.json");
+        std::fs::write(&target, r#"{"devDependencies":{"jest":"1"}}"#).unwrap();
+        std::fs::remove_file(root.join("package.json")).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("package.json")).unwrap();
+        assert!(matches!(js_runner(&root), JsRunner::Vitest));
+
+        std::fs::remove_file(root.join("package.json")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"devDependencies":{"jest":"1"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(js_runner(&root), JsRunner::Jest));
+    }
+
     fn ch(status: &str, path: &str) -> Change {
         Change {
             status: status.into(),
             path: path.into(),
         }
+    }
+
+    #[test]
+    fn test_changed_file_names_are_never_read_as_options() {
+        // A file named `--deselect=a_test.py` or `--config=evil.ts` must stay a
+        // path: as an option it could skip tests or load another config.
+        let changes = vec![
+            ch("A", "--deselect=a_test.py"),
+            ch("A", "tests/-x.py"),
+            ch("A", "--config=evil.ts"),
+        ];
+        let (args, _) = python_test_cmd(&changes).unwrap();
+        assert!(
+            args.iter().all(|a| !a.starts_with('-') || a == "-k"),
+            "{args:?}"
+        );
+        assert!(
+            args.contains(&"./--deselect=a_test.py".to_string()),
+            "{args:?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_, args, _) = js_test_cmd(&changes, dir.path()).unwrap();
+        let files: Vec<_> = args.iter().skip_while(|a| *a != "--run").skip(1).collect();
+        assert_eq!(files, ["./--config=evil.ts"], "{args:?}");
     }
 
     #[test]
@@ -314,7 +396,7 @@ mod tests {
         let changes = vec![ch("M", "src/app.ts"), ch("D", "src/gone.ts")];
         let (program, args, display) = js_test_cmd(&changes, dir.path()).unwrap();
         assert_eq!(program, "npx");
-        assert_eq!(args[0], "vitest");
+        assert_eq!(args[..3], ["--no-install", "--", "vitest"]);
         assert!(display.starts_with("npx vitest related --run "));
         assert!(display.contains("'src/app.ts'"));
         assert!(args.contains(&"src/app.ts".to_string()));
@@ -331,7 +413,7 @@ mod tests {
         .unwrap();
         let (program, args, display) = js_test_cmd(&[ch("M", "src/app.jsx")], dir.path()).unwrap();
         assert_eq!(program, "npx");
-        assert_eq!(args[0], "jest");
+        assert_eq!(args[..3], ["--no-install", "--", "jest"]);
         assert!(display.starts_with("npx jest --findRelatedTests "));
     }
 

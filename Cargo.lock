@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "bushido"
-version = "0.51.5"
+version = "0.51.6"
 dependencies = [
  "anyhow",
  "automod",

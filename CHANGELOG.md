@@ -5,6 +5,16 @@ All notable changes to Bushido (bdo) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.6] (2026-12-02)
+
+### Security
+
+- **`chrono` is replaced with `jiff` 1.0 (RUSTSEC-2026-0543).** `chrono` is unmaintained.
+  bdo's date and time handling now uses `jiff` 1.0.3, and `chrono` is no longer a
+  dependency. Timestamps in the tracking database are written in the same form as before,
+  so existing history, `bdo gain` and trust records are read as they were. With the
+  advisory gone, `cargo audit` no longer needs to ignore it.
+
 ## [0.51.5] (2026-11-28)
 
 ### Fixed

@@ -1346,6 +1346,65 @@ pub(crate) fn known_command_names() -> Vec<String> {
         .collect()
 }
 
+/// How a TOML-filtered command ended.
+enum TomlRun {
+    /// Every captured stream fit in memory and can be filtered.
+    Captured {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        exit_code: i32,
+        success: bool,
+    },
+    /// A stream outgrew the capture limit and was passed through unfiltered.
+    Forwarded { exit_code: i32 },
+}
+
+/// Reads the child's piped streams with a bounded capture, then waits for it.
+fn capture_toml_run(mut child: std::process::Child, label: &str) -> std::io::Result<TomlRun> {
+    use core::stream::{capture_or_forward, Capture, RAW_CAP};
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || match stdout {
+        Some(s) => capture_or_forward(s, RAW_CAP, std::io::stdout()),
+        None => Ok(Capture::Whole(Vec::new())),
+    });
+    let stderr_reader = std::thread::spawn(move || match stderr {
+        Some(s) => capture_or_forward(s, RAW_CAP, std::io::stderr()),
+        None => Ok(Capture::Whole(Vec::new())),
+    });
+    let joined = |h: std::thread::JoinHandle<std::io::Result<Capture>>| {
+        h.join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("output reader thread panicked")))
+    };
+    let out = joined(stdout_reader);
+    let err = joined(stderr_reader);
+    let status = child.wait()?;
+    let exit_code = core::utils::exit_code_from_status(&status, label);
+    match (out?, err?) {
+        (Capture::Whole(stdout), Capture::Whole(stderr)) => Ok(TomlRun::Captured {
+            stdout,
+            stderr,
+            exit_code,
+            success: status.success(),
+        }),
+        (out, err) => {
+            // Whatever was still held goes out raw, to the stream it came from.
+            if let Capture::Whole(bytes) = out {
+                let _ = std::io::Write::write_all(&mut std::io::stdout(), &bytes);
+            }
+            if let Capture::Whole(bytes) = err {
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), &bytes);
+            }
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            eprintln!(
+                "[bdo] output exceeds {} MiB — passed through unfiltered",
+                RAW_CAP / (1024 * 1024)
+            );
+            Ok(TomlRun::Forwarded { exit_code })
+        }
+    }
+}
+
 fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -1400,29 +1459,36 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
         };
 
     if let Some(filter) = toml_match {
-        // TOML match: capture stdout for filtering
-        let result = if filter.filter_stderr {
-            // Merge stderr into stdout so the filter can strip banners emitted by tools like liquibase
-            core::utils::resolved_command(&args[0])
-                .args(&args[1..])
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped()) // captured for merging
-                .output()
+        // TOML match: capture stdout (and stderr when the filter merges it)
+        // for filtering. Capture is bounded: a stream past RAW_CAP is passed
+        // through unfiltered instead of being held in memory.
+        let stderr_mode = if filter.filter_stderr {
+            std::process::Stdio::piped() // captured for merging
         } else {
-            core::utils::resolved_command(&args[0])
-                .args(&args[1..])
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::piped()) // capture
-                .stderr(std::process::Stdio::inherit()) // stderr always direct
-                .output()
+            std::process::Stdio::inherit() // stderr always direct
         };
+        let result = core::utils::resolved_command(&args[0])
+            .args(&args[1..])
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::piped())
+            .stderr(stderr_mode)
+            .spawn()
+            .and_then(|child| capture_toml_run(child, &raw_command));
 
         match result {
-            Ok(output) => {
-                let exit_code = core::utils::exit_code_from_output(&output, &raw_command);
-                let stdout_raw = String::from_utf8_lossy(&output.stdout);
-                let stderr_raw = String::from_utf8_lossy(&output.stderr);
+            Ok(TomlRun::Forwarded { exit_code }) => {
+                timer.track_passthrough(&raw_command, &format!("bdo:toml {}", raw_command));
+                core::tracking::record_parse_failure_silent(&raw_command, &error_message, true);
+                Ok(exit_code)
+            }
+            Ok(TomlRun::Captured {
+                stdout,
+                stderr,
+                exit_code,
+                success,
+            }) => {
+                let stdout_raw = String::from_utf8_lossy(&stdout);
+                let stderr_raw = String::from_utf8_lossy(&stderr);
 
                 // Merge stderr into the text to filter when filter_stderr is enabled;
                 // otherwise emit stderr directly so it is always visible.
@@ -1432,17 +1498,14 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
                     stdout_raw.to_string()
                 };
                 // Tee raw output BEFORE filtering on failure — lets LLM re-read if needed
-                let tee_hint = if !output.status.success() {
+                let tee_hint = if !success {
                     core::tee::tee_and_hint(&combined_raw, &raw_command, exit_code)
                 } else {
                     None
                 };
 
-                let filtered = core::toml_filter::apply_filter_for_run(
-                    filter,
-                    &combined_raw,
-                    output.status.success(),
-                );
+                let filtered =
+                    core::toml_filter::apply_filter_for_run(filter, &combined_raw, success);
                 // A failed run whose filtered text says nothing gets the
                 // tool's own words (its stderr) or its exit code.
                 let filtered = core::runner::with_failure_evidence(

@@ -26,7 +26,9 @@ lazy_static! {
     static ref RE_DEPRECATION: Regex = Regex::new(r"^DEPRECATION WARNING:").unwrap();
     static ref RE_FINISHED_IN: Regex = Regex::new(r"^Finished in \d").unwrap();
     static ref RE_SCREENSHOT: Regex = Regex::new(r"saved screenshot to (.+)").unwrap();
-    static ref RE_RSPEC_SUMMARY: Regex = Regex::new(r"^(\d+) examples?, (\d+) failures?").unwrap();
+    static ref RE_RSPEC_SUMMARY: Regex = Regex::new(
+        r"^\d+ examples?, \d+ failures?(?:, \d+ pending)?(?:, \d+ errors? occurred outside of examples)?$"
+    ).unwrap();
 }
 
 // ── JSON structures matching RSpec's --format json output ───────────────────
@@ -101,7 +103,7 @@ pub fn run(args: &[String], verbose: u8, executable: Option<&str>) -> Result<i32
         &args.join(" "),
         move |stdout| {
             if has_format {
-                let stripped = strip_noise(stdout);
+                let stripped = strip_noise(stdout, true);
                 filter_rspec_text(&stripped)
             } else {
                 filter_rspec_output(stdout)
@@ -115,7 +117,7 @@ pub fn run(args: &[String], verbose: u8, executable: Option<&str>) -> Result<i32
 
 /// Remove noise lines: Spring preloader, SimpleCov, DEPRECATION warnings,
 /// "Finished in" timing line, and Capybara screenshot details (keep path only).
-fn strip_noise(output: &str) -> String {
+fn strip_noise(output: &str, keep_timing: bool) -> String {
     let mut result = Vec::new();
     let mut in_simplecov_block = false;
 
@@ -133,7 +135,7 @@ fn strip_noise(output: &str) -> String {
         }
 
         // Skip "Finished in N seconds" line
-        if RE_FINISHED_IN.is_match(trimmed) {
+        if !keep_timing && RE_FINISHED_IN.is_match(trimmed) {
             continue;
         }
 
@@ -176,7 +178,7 @@ fn filter_rspec_output(output: &str) -> String {
     }
 
     // Strip noise (Spring, SimpleCov, etc.) and retry JSON parse
-    let stripped = strip_noise(output);
+    let stripped = strip_noise(output, false);
     match serde_json::from_str::<RspecOutput>(&stripped) {
         Ok(rspec) => return build_rspec_summary(&rspec),
         Err(e) => {
@@ -187,7 +189,7 @@ fn filter_rspec_output(output: &str) -> String {
         }
     }
 
-    filter_rspec_text(&stripped)
+    filter_rspec_text(&strip_noise(output, true))
 }
 
 fn build_rspec_summary(rspec: &RspecOutput) -> String {
@@ -279,33 +281,49 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
 
 /// State machine text fallback parser for when JSON is unavailable.
 fn filter_rspec_text(output: &str) -> String {
+    // An isolated counter is ordinary output, not an RSpec summary. Require
+    // the standard timing line immediately before it (ignoring blank lines).
+    // When there is more than one plausible footer, do not choose one.
+    let mut footer = None;
+    let mut after_timing = false;
+    for (index, line) in output.lines().enumerate() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        if after_timing && RE_RSPEC_SUMMARY.is_match(line)
+            && footer.replace((index, line)).is_some()
+        {
+            return fallback_tail(output, "rspec", 5);
+        }
+        after_timing = RE_FINISHED_IN.is_match(line);
+    }
+    let Some((summary_index, summary_line)) = footer else {
+        return fallback_tail(output, "rspec", 5);
+    };
+
     #[derive(PartialEq)]
     enum State {
         Header,
         Failures,
         FailedExamples,
-        Summary,
     }
 
     let mut state = State::Header;
     let mut failures: Vec<String> = Vec::new();
     let mut current_failure = String::new();
-    let mut summary_line = String::new();
-
-    for line in output.lines() {
+    for line in output.lines().take(summary_index) {
         let trimmed = line.trim();
+        if RE_FINISHED_IN.is_match(trimmed) {
+            continue;
+        }
 
         match state {
-            // A spec can print a summary-looking line before the run ends, so
-            // a summary does not end the scan: the last one is RSpec's own.
-            State::Header | State::Summary => {
+            State::Header => {
                 if trimmed == "Failures:" {
                     state = State::Failures;
                 } else if trimmed == "Failed examples:" {
                     state = State::FailedExamples;
-                } else if RE_RSPEC_SUMMARY.is_match(trimmed) {
-                    summary_line = trimmed.to_string();
-                    state = State::Summary;
                 }
             }
             State::Failures => {
@@ -322,13 +340,6 @@ fn filter_rspec_text(output: &str) -> String {
                     }
                     current_failure.clear();
                     state = State::FailedExamples;
-                } else if RE_RSPEC_SUMMARY.is_match(trimmed) {
-                    if !current_failure.trim().is_empty() {
-                        failures.push(compact_failure_block(&current_failure));
-                    }
-                    current_failure.clear();
-                    summary_line = trimmed.to_string();
-                    state = State::Summary;
                 } else if !trimmed.is_empty() {
                     // Skip gem-internal backtrace lines
                     if is_gem_backtrace(trimmed) {
@@ -338,13 +349,7 @@ fn filter_rspec_text(output: &str) -> String {
                     current_failure.push('\n');
                 }
             }
-            State::FailedExamples => {
-                if RE_RSPEC_SUMMARY.is_match(trimmed) {
-                    summary_line = trimmed.to_string();
-                    state = State::Summary;
-                }
-                // Skip "Failed examples:" section (just rspec commands to re-run)
-            }
+            State::FailedExamples => {} // Just rspec commands to re-run.
         }
     }
 
@@ -353,37 +358,23 @@ fn filter_rspec_text(output: &str) -> String {
         failures.push(compact_failure_block(&current_failure));
     }
 
-    // If we found a summary line, build result
-    if !summary_line.is_empty() {
-        if failures.is_empty() {
-            return format!("RSpec: {}", summary_line);
-        }
-        let mut result = format!("RSpec: {}\n", summary_line);
-        for (i, failure) in failures.iter().take(MAX_RSPEC_FAILURES).enumerate() {
-            result.push_str(&format!("{}. ✗ {}\n", i + 1, failure));
-            if i < failures.len().min(MAX_RSPEC_FAILURES) - 1 {
-                result.push('\n');
-            }
-        }
-        if failures.len() > MAX_RSPEC_FAILURES {
-            result.push_str(&format!(
-                "\n... +{} more failures\n",
-                failures.len() - MAX_RSPEC_FAILURES
-            ));
-        }
-        return result.trim().to_string();
+    if failures.is_empty() {
+        return format!("RSpec: {summary_line}");
     }
-
-    // Fallback: look for summary anywhere
-    for line in output.lines().rev() {
-        let t = line.trim();
-        if t.contains("example") && (t.contains("failure") || t.contains("pending")) {
-            return format!("RSpec: {}", t);
+    let mut result = format!("RSpec: {summary_line}\n");
+    for (i, failure) in failures.iter().take(MAX_RSPEC_FAILURES).enumerate() {
+        result.push_str(&format!("{}. ✗ {}\n", i + 1, failure));
+        if i < failures.len().min(MAX_RSPEC_FAILURES) - 1 {
+            result.push('\n');
         }
     }
-
-    // Last resort: last 5 lines
-    fallback_tail(output, "rspec", 5)
+    if failures.len() > MAX_RSPEC_FAILURES {
+        result.push_str(&format!(
+            "\n... +{} more failures\n",
+            failures.len() - MAX_RSPEC_FAILURES
+        ));
+    }
+    result.trim().to_string()
 }
 
 /// Check if a line is a numbered failure like "1) User#full_name..."
@@ -672,6 +663,7 @@ Failures:
        expected true got false
      # ./spec/models/user_spec.rb:5
 
+Finished in 0.1 seconds
 4 examples, 1 failure
 "#;
         let result = filter_rspec_output(text);
@@ -699,6 +691,7 @@ Failures:
        expected 200 got 500
      # ./spec/controllers/api_spec.rb:42
 
+Finished in 0.1 seconds
 9 examples, 2 failures
 "#;
         let result = filter_rspec_text(text);
@@ -776,7 +769,7 @@ Failures:
     #[test]
     fn test_strip_noise_spring() {
         let input = "Running via Spring preloader in process 12345\n...\n3 examples, 0 failures";
-        let result = strip_noise(input);
+        let result = strip_noise(input, false);
         assert!(!result.contains("Spring"));
         assert!(result.contains("3 examples"));
     }
@@ -784,7 +777,7 @@ Failures:
     #[test]
     fn test_strip_noise_simplecov() {
         let input = "...\n\nCoverage report generated for RSpec to /app/coverage.\n142 / 200 LOC (71.0%) covered.\n\n3 examples, 0 failures";
-        let result = strip_noise(input);
+        let result = strip_noise(input, false);
         assert!(!result.contains("Coverage report"));
         assert!(!result.contains("LOC"));
         assert!(result.contains("3 examples"));
@@ -793,7 +786,7 @@ Failures:
     #[test]
     fn test_strip_noise_deprecation() {
         let input = "DEPRECATION WARNING: Using `return` in before callbacks is deprecated.\n...\n3 examples, 0 failures";
-        let result = strip_noise(input);
+        let result = strip_noise(input, false);
         assert!(!result.contains("DEPRECATION"));
         assert!(result.contains("3 examples"));
     }
@@ -801,7 +794,7 @@ Failures:
     #[test]
     fn test_strip_noise_finished_in() {
         let input = "...\nFinished in 12.34 seconds (files took 3.21 seconds to load)\n3 examples, 0 failures";
-        let result = strip_noise(input);
+        let result = strip_noise(input, false);
         assert!(!result.contains("Finished in 12.34"));
         assert!(result.contains("3 examples"));
     }
@@ -809,7 +802,7 @@ Failures:
     #[test]
     fn test_strip_noise_capybara_screenshot() {
         let input = "...\n     saved screenshot to /tmp/capybara/screenshots/2026_failed.png\n3 examples, 1 failure";
-        let result = strip_noise(input);
+        let result = strip_noise(input, false);
         assert!(result.contains("[screenshot:"));
         assert!(result.contains("failed.png"));
         assert!(!result.contains("saved screenshot to"));
@@ -881,6 +874,7 @@ Failed examples:
 rspec ./spec/models/user_spec.rb:15 # User#full_name returns first and last name
 rspec ./spec/controllers/api_spec.rb:42 # Api::Controller#index returns success
 
+Finished in 0.1 seconds
 12 examples, 2 failures
 
 Coverage report generated for RSpec to /app/coverage.
@@ -948,6 +942,7 @@ Failures:
      Failure/Error: expect(true).to eq(false)
      # ./spec/models/role_spec.rb:35
 
+Finished in 0.1 seconds
 14 examples, 7 failures
 "#;
         let result = filter_rspec_text(text);
@@ -973,6 +968,7 @@ Failed examples:
 
 rspec ./spec/models/user_spec.rb:5 # User is valid
 
+Finished in 0.1 seconds
 5 examples, 1 failure
 "#;
         let result = filter_rspec_text(text);
@@ -1053,5 +1049,25 @@ rspec ./spec/models/user_spec.rb:5 # User is valid
                     5 examples, 2 failures\n";
         let result = filter_rspec_text(text);
         assert_eq!(result, "RSpec: 5 examples, 2 failures");
+    }
+
+    #[test]
+    fn test_footer_summary_is_not_replaced_by_a_later_status_line() {
+        let text = "Finished in 0.1 seconds\n\n5 examples, 2 failures\n\n0 examples, 0 failures\n";
+        assert_eq!(filter_rspec_text(text), "RSpec: 5 examples, 2 failures");
+    }
+
+    #[test]
+    fn test_missing_footer_does_not_turn_a_log_line_into_a_summary() {
+        let output = filter_rspec_text("progress: 5 examples, 0 failures so far\nrun interrupted\n");
+        assert!(!output.starts_with("RSpec: 5 examples"), "{output}");
+        assert!(!output.starts_with("RSpec: progress:"), "{output}");
+        assert!(output.contains("run interrupted"), "{output}");
+    }
+
+    #[test]
+    fn test_multiple_footer_candidates_are_not_reported_as_a_summary() {
+        let text = "Finished in 0.1 seconds\n1 example, 1 failure\nFinished in 0.2 seconds\n1 example, 0 failures\n";
+        assert!(!filter_rspec_text(text).starts_with("RSpec:"));
     }
 }

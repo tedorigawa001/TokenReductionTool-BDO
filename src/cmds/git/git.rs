@@ -959,15 +959,14 @@ pub(crate) fn filter_log_output(
     // Bushido injected format: split output into commit blocks separated by
     // NUL, which a commit message cannot contain (a text separator such as
     // the old `---END---` could be written into a body to forge a commit).
-    let commits: Vec<&str> = output.split(LOG_COMMIT_END).collect();
+    // Git also emits NUL between entries with -z. Ignore the empty blocks
+    // before applying the display limit and counting omitted commits.
+    let commits: Vec<&str> = output.split(LOG_COMMIT_END).map(str::trim)
+        .filter(|block| !block.is_empty()).collect();
     let max_commits = if user_set_limit { commits.len() } else { limit };
 
     let mut result = Vec::new();
     for block in commits.iter().take(max_commits) {
-        let block = block.trim();
-        if block.is_empty() {
-            continue;
-        }
         let mut lines = block.lines();
         // First line is the header: hash subject (date) <author>
         let header = match lines.next() {
@@ -1000,8 +999,7 @@ pub(crate) fn filter_log_output(
         }
     }
 
-    let commit_count = commits.iter().filter(|c| !c.trim().is_empty()).count();
-    if commit_count > max_commits {
+    if commits.len() > max_commits {
         result.push(log_more_notice(limit));
     }
     result.join("\n").trim().to_string()

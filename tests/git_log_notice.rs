@@ -65,6 +65,14 @@ fn a_capped_log_says_so() {
 }
 
 #[test]
+fn nul_separators_do_not_count_toward_the_log_limit() {
+    let dir = repo_with_commits(12);
+    let s = stdout(&log(dir.path(), &["-z"]));
+    assert_eq!(commit_lines(&s), 10, "{s}");
+    assert!(s.contains(NOTICE), "{s}");
+}
+
+#[test]
 fn a_log_that_shows_everything_says_nothing() {
     // The boundary: exactly the cap, which the extra commit requested must not
     // mistake for more.

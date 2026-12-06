@@ -1209,3 +1209,6 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   - これらのファイルは `bounded_read::read_text`（通常ファイルのみ、1 MiB まで、FIFO を待たない）で読む。
 - **テスト**: `tests/forged_output_and_bounds.rs`（実 git のコミット本文、FIFO の csproj・global.json・
   filters.toml）と rspec の単体テスト 2 件。5 件とも修正前のコードで失敗することを確認。
+- **追加修正**: `git log -z` の空の区切りを件数に数えない。RSpec のテキスト要約は標準の終了時刻行に
+  続く候補が 1 件の場合だけ採用する。プロジェクトのフィルタはプレビュー・適用ともリンクを拒否し、
+  プロジェクト内の通常ファイルだけを読む。

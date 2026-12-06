@@ -13,6 +13,7 @@
 
 #[cfg(test)]
 use super::integrity;
+use crate::core::bounded_read::{read_text, Links};
 use crate::core::constants::{BDO_DATA_DIR, TRUSTED_FILTERS_JSON};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -103,9 +104,8 @@ pub fn check_trust(filter_path: &Path) -> Result<TrustStatus> {
 /// bytes that were hashed. Reading the file again after the check would let
 /// it change in between.
 pub fn check_trust_and_read(filter_path: &Path) -> Result<(TrustStatus, Option<String>)> {
-    let text = |bytes: Vec<u8>| String::from_utf8(bytes).ok();
     if env_override() {
-        let content = std::fs::read(filter_path).ok().and_then(text);
+        let content = read_text(filter_path, Links::Follow);
         return Ok((TrustStatus::EnvOverride, content));
     }
 
@@ -127,12 +127,17 @@ pub fn check_trust_and_read(filter_path: &Path) -> Result<(TrustStatus, Option<S
     };
 
     // Read the resolved path once; the hash and the content come from it.
-    let bytes = std::fs::read(&key)
-        .with_context(|| format!("Failed to hash: {}", filter_path.display()))?;
-    let actual_hash = crate::core::utils::sha256_hex(&bytes);
+    // A FIFO or an oversized file is refused rather than waited on or held.
+    let content = read_text(Path::new(&key), Links::Follow).with_context(|| {
+        format!(
+            "Failed to hash: {} (not a regular text file of at most 1 MiB)",
+            filter_path.display()
+        )
+    })?;
+    let actual_hash = crate::core::utils::sha256_hex(content.as_bytes());
 
     if actual_hash == entry.sha256 {
-        Ok((TrustStatus::Trusted, text(bytes)))
+        Ok((TrustStatus::Trusted, Some(content)))
     } else {
         Ok((
             TrustStatus::ContentChanged {
@@ -228,24 +233,18 @@ pub fn run_trust(list: bool) -> Result<()> {
     }
 
     // Read ONCE to prevent TOCTOU: display + hash from same buffer
-    let content_bytes = std::fs::read(filter_path).context("Failed to read .bdo/filters.toml")?;
-    let content = String::from_utf8_lossy(&content_bytes);
+    let content = read_text(filter_path, Links::Follow)
+        .context("Failed to read .bdo/filters.toml (not a regular text file of at most 1 MiB)")?;
 
     println!("=== .bdo/filters.toml ===");
     println!("{}", terminal_text(&content, true));
     println!("=========================");
     println!();
 
-    // Risk summary
-    if let Ok(text) = std::str::from_utf8(&content_bytes) {
-        print_risk_summary(text);
-    } else {
-        println!("Risk summary:");
-        println!("  The file is not valid UTF-8, so no filters will apply.");
-    }
+    print_risk_summary(&content);
 
     // Hash the in-memory buffer (not a second file read)
-    let hash = crate::core::utils::sha256_hex(&content_bytes);
+    let hash = crate::core::utils::sha256_hex(content.as_bytes());
 
     // Store trust with pre-computed hash
     trust_filter_with_hash(filter_path, &hash)?;

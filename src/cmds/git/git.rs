@@ -771,7 +771,7 @@ fn run_log(
     // Use %b (body) to preserve first line of commit body for agent context
     // (BREAKING CHANGE, Closes #xxx, design notes)
     if !has_format_flag {
-        cmd.args(["--pretty=format:%h %s (%ar) <%an>%n%b%n---END---"]);
+        cmd.args([LOG_PRETTY_FORMAT]);
     }
 
     // Determine limit: respect user's explicit -N flag, use sensible defaults otherwise
@@ -928,6 +928,10 @@ fn log_more_notice(limit: usize) -> String {
 /// so we skip line capping (git already returns exactly N commits) and use a
 /// wider truncation threshold (120 chars) to preserve commit context that LLMs
 /// need for rebase/squash operations.
+/// Ends each commit in the format bdo injects into `git log`.
+const LOG_COMMIT_END: char = '\0';
+const LOG_PRETTY_FORMAT: &str = "--pretty=format:%h %s (%ar) <%an>%n%b%x00";
+
 pub(crate) fn filter_log_output(
     output: &str,
     limit: usize,
@@ -937,7 +941,7 @@ pub(crate) fn filter_log_output(
     let truncate_width = if user_set_limit { 120 } else { 80 };
 
     // When user specified their own format (--oneline, --pretty, --format),
-    // Bushido did not inject ---END--- markers. Use simple line-based truncation.
+    // Bushido did not inject its commit separators. Use simple line-based truncation.
     if user_format {
         let lines: Vec<&str> = output.lines().collect();
         let max_lines = if user_set_limit { lines.len() } else { limit };
@@ -952,8 +956,10 @@ pub(crate) fn filter_log_output(
         return shown.join("\n");
     }
 
-    // Bushido injected format: split output into commit blocks separated by ---END---
-    let commits: Vec<&str> = output.split("---END---").collect();
+    // Bushido injected format: split output into commit blocks separated by
+    // NUL, which a commit message cannot contain (a text separator such as
+    // the old `---END---` could be written into a body to forge a commit).
+    let commits: Vec<&str> = output.split(LOG_COMMIT_END).collect();
     let max_commits = if user_set_limit { commits.len() } else { limit };
 
     let mut result = Vec::new();
@@ -2611,7 +2617,7 @@ A  added.rs
 
     #[test]
     fn test_filter_log_output() {
-        let output = "abc1234 This is a commit message (2 days ago) <author>\n\n---END---\ndef5678 Another commit (1 week ago) <other>\n\n---END---\n";
+        let output = "abc1234 This is a commit message (2 days ago) <author>\n\n\0def5678 Another commit (1 week ago) <other>\n\n\0";
         let result = filter_log_output(output, 10, false, false);
         assert!(result.contains("abc1234"));
         assert!(result.contains("def5678"));
@@ -2621,7 +2627,7 @@ A  added.rs
     #[test]
     fn test_filter_log_output_with_body() {
         // Commit with body: first non-trailer body line should appear indented
-        let output = "abc1234 feat: add feature (2 days ago) <author>\nBREAKING CHANGE: removed old API\nSigned-off-by: Author <a@b.com>\n---END---\ndef5678 fix: typo (1 day ago) <other>\n\n---END---\n";
+        let output = "abc1234 feat: add feature (2 days ago) <author>\nBREAKING CHANGE: removed old API\nSigned-off-by: Author <a@b.com>\n\0def5678 fix: typo (1 day ago) <other>\n\n\0";
         let result = filter_log_output(output, 10, false, false);
         assert!(result.contains("abc1234"));
         assert!(result.contains("BREAKING CHANGE: removed old API"));
@@ -2635,7 +2641,7 @@ A  added.rs
     #[test]
     fn test_filter_log_output_skips_trailers() {
         // Body with only trailers should not produce a body line
-        let output = "abc1234 chore: bump (1 day ago) <bot>\nSigned-off-by: Bot <bot@ci>\nCo-authored-by: Human <h@b>\n---END---\n";
+        let output = "abc1234 chore: bump (1 day ago) <bot>\nSigned-off-by: Bot <bot@ci>\nCo-authored-by: Human <h@b>\n\0";
         let result = filter_log_output(output, 10, false, false);
         assert!(result.contains("abc1234"));
         assert!(!result.contains("Signed-off-by:"));
@@ -2655,7 +2661,7 @@ A  added.rs
     #[test]
     fn test_filter_log_output_cap_lines() {
         let output = (0..20)
-            .map(|i| format!("hash{} message {} (1 day ago) <author>\n\n---END---", i, i))
+            .map(|i| format!("hash{} message {} (1 day ago) <author>\n\n\0", i, i))
             .collect::<Vec<_>>()
             .join("\n");
         let result = filter_log_output(&output, 5, false, false);
@@ -2668,7 +2674,7 @@ A  added.rs
     fn test_filter_log_output_user_limit_no_cap() {
         // When user explicitly passes -N, all N lines should be returned (no re-truncation)
         let output = (0..20)
-            .map(|i| format!("hash{} message {} (1 day ago) <author>\n\n---END---", i, i))
+            .map(|i| format!("hash{} message {} (1 day ago) <author>\n\n\0", i, i))
             .collect::<Vec<_>>()
             .join("\n");
         let result = filter_log_output(&output, 20, true, false);
@@ -2870,7 +2876,7 @@ no changes added to commit (use "git add" and/or "git commit -a")
     }
 
     /// Regression test: --oneline and other user format flags must preserve all commits.
-    /// Before fix, filter_log_output split on ---END--- which doesn't exist when
+    /// Before fix, filter_log_output split on the old ---END--- separator, which doesn't exist when
     /// the user specifies their own format, resulting in only 2 commits surviving.
     #[test]
     fn test_filter_log_output_user_format_oneline() {
@@ -2881,7 +2887,7 @@ no changes added to commit (use "git add" and/or "git commit -a")
                               mno7890 test: add tests\n";
 
         let result = filter_log_output(oneline_output, 10, false, true);
-        // All 5 lines must survive — no ---END--- splitting
+        // All 5 lines must survive — no commit splitting
         assert_eq!(result.lines().count(), 5);
         assert!(result.contains("abc1234"));
         assert!(result.contains("mno7890"));
@@ -3157,7 +3163,7 @@ no changes added to commit (use "git add" and/or "git commit -a")
             .collect::<Vec<_>>()
             .join("\n");
         let output = format!(
-            "abc1234 feat: big change (1 day ago) <author>\n{}\n---END---\n",
+            "abc1234 feat: big change (1 day ago) <author>\n{}\n\0",
             body_lines
         );
         let result = filter_log_output(&output, 10, false, false);

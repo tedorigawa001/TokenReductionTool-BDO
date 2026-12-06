@@ -26,7 +26,7 @@ lazy_static! {
     static ref RE_DEPRECATION: Regex = Regex::new(r"^DEPRECATION WARNING:").unwrap();
     static ref RE_FINISHED_IN: Regex = Regex::new(r"^Finished in \d").unwrap();
     static ref RE_SCREENSHOT: Regex = Regex::new(r"saved screenshot to (.+)").unwrap();
-    static ref RE_RSPEC_SUMMARY: Regex = Regex::new(r"(\d+) examples?, (\d+) failures?").unwrap();
+    static ref RE_RSPEC_SUMMARY: Regex = Regex::new(r"^(\d+) examples?, (\d+) failures?").unwrap();
 }
 
 // ── JSON structures matching RSpec's --format json output ───────────────────
@@ -296,7 +296,9 @@ fn filter_rspec_text(output: &str) -> String {
         let trimmed = line.trim();
 
         match state {
-            State::Header => {
+            // A spec can print a summary-looking line before the run ends, so
+            // a summary does not end the scan: the last one is RSpec's own.
+            State::Header | State::Summary => {
                 if trimmed == "Failures:" {
                     state = State::Failures;
                 } else if trimmed == "Failed examples:" {
@@ -342,9 +344,6 @@ fn filter_rspec_text(output: &str) -> String {
                     state = State::Summary;
                 }
                 // Skip "Failed examples:" section (just rspec commands to re-run)
-            }
-            State::Summary => {
-                break;
             }
         }
     }
@@ -1026,5 +1025,33 @@ rspec ./spec/models/user_spec.rb:5 # User is valid
     fn test_has_format_flag_equals() {
         let args = ["--format=json".to_string()];
         assert!(args.iter().any(|a| a.starts_with("--format=")));
+    }
+
+    #[test]
+    fn test_printed_summary_cannot_hide_the_real_one() {
+        // A spec printed a summary-looking line before the real run ended.
+        let text = "Randomized with seed 1\n\
+                    0 examples, 0 failures\n\
+                    ..F\n\
+                    \n\
+                    Failures:\n\
+                    \n\
+                      1) User saves\n\
+                         Failure/Error: expect(x).to eq(1)\n\
+                    \n\
+                    Finished in 0.1 seconds\n\
+                    3 examples, 1 failure\n";
+        let result = filter_rspec_text(text);
+        assert!(result.starts_with("RSpec: 3 examples, 1 failure"), "{result}");
+        assert!(result.contains("User saves"), "{result}");
+    }
+
+    #[test]
+    fn test_summary_must_start_the_line() {
+        let text = "note: expected 5 examples, 0 failures here\n\
+                    Finished in 0.1 seconds\n\
+                    5 examples, 2 failures\n";
+        let result = filter_rspec_text(text);
+        assert_eq!(result, "RSpec: 5 examples, 2 failures");
     }
 }

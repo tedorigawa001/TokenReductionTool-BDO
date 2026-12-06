@@ -146,6 +146,8 @@ Hook-based agents rewrite Bash commands (e.g., `git status` -> `bdo git status`)
 
 **Important:** the hook only runs on Bash tool calls. Claude Code built-in tools like `Read`, `Grep`, and `Glob` do not pass through the Bash hook, so they are not auto-rewritten. To get Bushido's compact output for those workflows, use shell commands (`cat`/`head`/`tail`, `rg`/`grep`, `find`) or call `bdo read`, `bdo grep`, or `bdo find` directly.
 
+When the hook detects `RIPGREP_CONFIG_PATH`, it leaves native `rg` commands unchanged so they keep their search settings. `bdo grep` ignores ripgrep's config, including in raw mode when native grep is unavailable.
+
 ## How It Works
 
 ```

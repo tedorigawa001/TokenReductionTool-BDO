@@ -3,8 +3,12 @@
 use lazy_static::lazy_static;
 use regex::{Regex, RegexSet};
 
-use super::lexer::{split_on_operators, tokenize, TokenKind};
+use super::lexer::{
+    canonicalize_segment, split_on_operators, take_shell_argument, tokenize, TokenKind,
+};
 use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES};
+
+const RG_CONFIG_PATH: &str = "RIPGREP_CONFIG_PATH";
 
 /// Result of classifying a command.
 #[derive(Debug, PartialEq)]
@@ -44,31 +48,257 @@ pub fn category_avg_tokens(category: &str, subcmd: &str) -> usize {
     }
 }
 
-/// The command the rewriter routes on: past every prefix it looks through
-/// (`VAR=value`, `env`, `sudo`, the shell builtins such as `command` and
-/// `exec`, and the user's `transparent_prefixes`), with git's global options
-/// (`git -C dir`, `--no-pager`) removed. Permission rules judge this command
-/// as well, so a prefix the rewriter ignores cannot hide it from them.
-pub(crate) fn routed_command(segment: &str, transparent_prefixes: &[String]) -> String {
+/// What a segment runs, as deny and ask rules should judge it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RoutedSegment {
+    /// The command past every prefix bdo can see through.
+    pub text: String,
+    /// Part of the segment hides what it runs from bdo: a wrapper with
+    /// options (`sudo -u root …`), `eval`, `sh -c`, `xargs`, `find -exec`, an
+    /// unknown git global option or a git alias. A deny rule cannot be ruled
+    /// out, so such a segment never earns an automatic allow.
+    pub opaque: bool,
+}
+
+/// Programs that run another command given as their arguments, in a way bdo
+/// does not take apart. Only opaque when something follows: a bare `env`
+/// prints the environment and runs nothing.
+const OPAQUE_RUNNERS: &[&str] = &[
+    "eval", "xargs", "parallel", "watch", "su", "doas", "pkexec", "chroot", "stdbuf", "ionice",
+    "taskset", "setsid", "flock", "script", "unbuffer", "strace", "ltrace", "env", "sudo",
+    "command", "builtin", "exec", "nice", "nohup", "timeout", "time",
+];
+
+/// Shells. `bash build.sh` runs a script file, as `./build.sh` does, and hides
+/// no command; `bash -c '<command>'` runs a command given as a string.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish"];
+
+/// Whether a shell's leading options include `-c` (also bundled: `-lc`, `-ec`).
+fn shell_runs_a_string(args: &str) -> bool {
+    args.split_whitespace()
+        .take_while(|w| w.starts_with('-') && *w != "--")
+        .any(|w| (!w.starts_with("--") && w[1..].contains('c')) || w == "--command")
+}
+
+/// The first whitespace-separated word of `s` and the text after it.
+fn first_word(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    match s.find(char::is_whitespace) {
+        Some(i) => (&s[..i], s[i..].trim_start()),
+        None => (s, ""),
+    }
+}
+
+/// The command a segment runs, for deny and ask rules: past every prefix the
+/// rewriter looks through (`VAR=value`, `env`, `sudo`, the shell builtins such
+/// as `command` and `exec`, and the user's `transparent_prefixes`), past shell
+/// keywords and wrappers that run the rest as it is (`!`, `then`, `time`,
+/// `timeout 5`, `nice`, `nohup`, `bdo proxy`), with a path reduced to the
+/// program name and git's global options removed. A prefix cannot hide a
+/// command from the rules.
+pub(crate) fn route_for_rules(segment: &str, transparent_prefixes: &[String]) -> RoutedSegment {
     let prefixes = normalize_transparent_prefixes(transparent_prefixes);
-    let mut cmd = segment.trim();
+    // `(git push)` and `{ git push; }` run `git push`.
+    let mut cmd = segment
+        .trim()
+        .trim_start_matches(['(', '{'])
+        .trim_end_matches([')', '}'])
+        .trim();
+    let mut opaque = false;
     for _ in 0..MAX_PREFIX_DEPTH {
         let (env, rest) = strip_disabled_prefix(cmd);
         if !env.is_empty() {
             cmd = rest;
             continue;
         }
-        let next = SHELL_PREFIX_BUILTINS
+        if let Some(rest) = SHELL_PREFIX_BUILTINS
             .iter()
             .copied()
             .chain(prefixes.iter().map(String::as_str))
-            .find_map(|prefix| strip_word_prefix(cmd, prefix));
-        match next {
-            Some(rest) if !rest.is_empty() => cmd = rest,
-            _ => break,
+            .find_map(|prefix| strip_word_prefix(cmd, prefix))
+            .filter(|rest| !rest.is_empty())
+        {
+            cmd = rest;
+            continue;
         }
+        let (word, rest) = first_word(cmd);
+        if rest.is_empty() {
+            break;
+        }
+        let next = match word {
+            // Shell keywords and wrappers that run the rest as it is.
+            "!" | "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "nohup" => rest,
+            "time" => strip_word_prefix(rest, "-p").unwrap_or(rest),
+            "nice" => skip_options(rest, &["-n", "--adjustment"]),
+            "timeout" => {
+                first_word(skip_options(
+                    rest,
+                    &["-s", "--signal", "-k", "--kill-after"],
+                ))
+                .1
+            }
+            // `bdo proxy git push` runs `git push`, and so does `bdo git push`.
+            "bdo" => {
+                let (sub, after) = first_word(rest);
+                match sub {
+                    "proxy" | "err" | "test" | "summary" => after,
+                    "run" if first_word(after).0.starts_with('-') => {
+                        // `bdo run -c '<shell string>'`
+                        opaque = true;
+                        after
+                    }
+                    "run" => after,
+                    _ => rest,
+                }
+            }
+            // `/usr/bin/git push` runs git.
+            _ if word.contains('/') && !word.starts_with('-') => {
+                let name = word.rsplit('/').next().unwrap_or(word);
+                if name.is_empty() {
+                    break;
+                }
+                let start = cmd.trim_start();
+                cmd = &start[word.len() - name.len()..];
+                continue;
+            }
+            _ => break,
+        };
+        if next.is_empty() || next == cmd {
+            break;
+        }
+        cmd = next;
     }
-    strip_git_global_opts(cmd)
+    let (word, args) = first_word(cmd);
+    // What is left starts with an option of a wrapper stripped above
+    // (`sudo -u root git`, `env -i git`), is a runner bdo does not look into
+    // with a command after it, or is a shell given a command string.
+    if word.starts_with('-')
+        || (OPAQUE_RUNNERS.contains(&word) && !args.is_empty())
+        || (SHELLS.contains(&word) && shell_runs_a_string(args))
+    {
+        opaque = true;
+    }
+    if word == "find"
+        && cmd
+            .split_whitespace()
+            .any(|w| matches!(w, "-exec" | "-execdir" | "-ok" | "-okdir"))
+    {
+        opaque = true;
+    }
+    let (text, git_opaque) = route_git(cmd);
+    RoutedSegment {
+        text,
+        opaque: opaque || git_opaque,
+    }
+}
+
+/// `rest` past leading options; each option in `with_value` takes the next
+/// word as its value unless it is written `--opt=value`.
+fn skip_options<'a>(mut rest: &'a str, with_value: &[&str]) -> &'a str {
+    loop {
+        let (word, after) = first_word(rest);
+        if !word.starts_with('-') || word == "-" {
+            return rest;
+        }
+        if word == "--" {
+            return after;
+        }
+        rest = if with_value.contains(&word) {
+            first_word(after).1
+        } else {
+            after
+        };
+    }
+}
+
+/// Git global options that take a value, given as the next word.
+const GIT_OPTS_WITH_VALUE: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--super-prefix",
+];
+
+/// Git global options that take no value.
+const GIT_FLAGS: &[&str] = &[
+    "-p",
+    "-P",
+    "--paginate",
+    "--no-pager",
+    "--bare",
+    "--no-replace-objects",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+    "--no-optional-locks",
+    "--no-lazy-fetch",
+    "--no-advice",
+];
+
+/// `git <global options> <subcommand> …` as `git <subcommand> …`, read one word
+/// at a time the way git does. Returns whether an option hides what runs: an
+/// option bdo does not know, or a config value that defines an alias
+/// (`-c alias.p=push`, `--config-env=alias.p=ENV`).
+fn route_git(cmd: &str) -> (String, bool) {
+    let Some((program, mut rest)) = take_shell_argument(cmd) else {
+        return (cmd.to_string(), false);
+    };
+    if canonicalize_segment(program).text != "git" {
+        return (cmd.to_string(), false);
+    }
+    let mut opaque = false;
+    while !rest.is_empty() {
+        let Some((raw_word, after)) = take_shell_argument(rest) else {
+            opaque = true;
+            break;
+        };
+        let word = canonicalize_segment(raw_word);
+        if word.has_expansion {
+            opaque = true;
+            break;
+        }
+        let word = word.text.as_str();
+        if !word.starts_with('-') {
+            break;
+        }
+        let (name, attached) = match word.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+            // `-C<dir>`, `-c<key=value>`
+            _ if (word.starts_with("-C") || word.starts_with("-c")) && word.len() > 2 => {
+                (&word[..2], Some(&word[2..]))
+            }
+            _ => (word, None),
+        };
+        if GIT_FLAGS.contains(&name) || name == "--exec-path" {
+            rest = after;
+            continue;
+        }
+        if !GIT_OPTS_WITH_VALUE.contains(&name) {
+            opaque = true;
+            break;
+        }
+        let (value, after) = if let Some(value) = attached {
+            (value.to_owned(), after)
+        } else {
+            let Some((value, after)) = take_shell_argument(after) else {
+                opaque = true;
+                break;
+            };
+            let value = canonicalize_segment(value);
+            opaque |= value.has_expansion;
+            (value.text, after)
+        };
+        if matches!(name, "-c" | "--config-env") && value.to_ascii_lowercase().starts_with("alias.")
+        {
+            opaque = true;
+        }
+        rest = after;
+    }
+    (format!("git {rest}").trim_end().to_string(), opaque)
 }
 
 lazy_static! {
@@ -547,6 +777,16 @@ pub fn rewrite_command(
     excluded: &[String],
     transparent_prefixes: &[String],
 ) -> Option<String> {
+    let inherited_rg_config = std::env::var_os(RG_CONFIG_PATH).is_some_and(|path| !path.is_empty());
+    rewrite_command_with_rg_config(cmd, excluded, transparent_prefixes, inherited_rg_config)
+}
+
+fn rewrite_command_with_rg_config(
+    cmd: &str,
+    excluded: &[String],
+    transparent_prefixes: &[String],
+    inherited_rg_config: bool,
+) -> Option<String> {
     // Bash line continuations (`\<NL>`, `\<CRLF>`) and the leading whitespace that
     // follows are syntactically equivalent to a single space, but `cmd.trim()` does
     // not unwrap them so a leading backslash-newline used to defeat the whole matcher.
@@ -579,16 +819,32 @@ pub fn rewrite_command(
         return Some(trimmed.to_string());
     }
 
-    rewrite_compound(trimmed, &compiled, &normalized_prefixes)
+    rewrite_compound(trimmed, compiled, &normalized_prefixes, inherited_rg_config)
 }
 
 /// Rewrite a compound command (with `&&`, `||`, `;`, `|`) by rewriting each segment.
 fn rewrite_compound(
     cmd: &str,
-    excluded: &[ExcludePattern],
+    mut excluded: Vec<ExcludePattern>,
     transparent_prefixes: &[String],
+    inherited_rg_config: bool,
 ) -> Option<String> {
     let tokens = tokenize(cmd);
+    // bdo grep suppresses rg's config to match native grep. Leave native rg
+    // alone when it may use a config, including a shell assignment earlier
+    // in the same command. Don't open or interpret the config file here.
+    if inherited_rg_config
+        || tokens.iter().any(|token| {
+            token.kind == TokenKind::Arg
+                && token
+                    .value
+                    .trim_start_matches(['\'', '"', ':'])
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case(RG_CONFIG_PATH))
+        })
+    {
+        excluded.push(ExcludePattern::Prefix("rg ".into()));
+    }
     let mut result = String::with_capacity(cmd.len() + 32);
     let mut any_changed = false;
     let mut seg_start: usize = 0;
@@ -600,7 +856,7 @@ fn rewrite_compound(
         match tok.kind {
             TokenKind::Operator => {
                 let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
+                let rewritten = rewrite_segment(seg, &excluded, transparent_prefixes)
                     .unwrap_or_else(|| seg.to_string());
                 if rewritten != seg {
                     any_changed = true;
@@ -654,7 +910,7 @@ fn rewrite_compound(
             }
             TokenKind::Shellism if tok.value == "&" => {
                 let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
+                let rewritten = rewrite_segment(seg, &excluded, transparent_prefixes)
                     .unwrap_or_else(|| seg.to_string());
                 if rewritten != seg {
                     any_changed = true;
@@ -672,7 +928,7 @@ fn rewrite_compound(
 
     let seg = cmd[seg_start..].trim();
     let rewritten =
-        rewrite_segment(seg, excluded, transparent_prefixes).unwrap_or_else(|| seg.to_string());
+        rewrite_segment(seg, &excluded, transparent_prefixes).unwrap_or_else(|| seg.to_string());
     if rewritten != seg {
         any_changed = true;
     }
@@ -1019,6 +1275,18 @@ mod tests {
     use super::super::report::RtkStatus;
     use super::*;
 
+    #[test]
+    fn test_route_git_consumes_quoted_option_values_as_single_arguments() {
+        for cmd in [
+            r#"git -C "work tree" status"#,
+            r#"git -C'work tree' status"#,
+            r#"git --git-dir="work tree/.git" status"#,
+            r#"git -c user.name="Example User" status"#,
+            r#"git -C work\ tree status"#,
+        ] {
+            assert_eq!(route_git(cmd), ("git status".into(), false), "{cmd}");
+        }
+    }
     fn rewrite_command_no_prefixes(cmd: &str, excluded: &[String]) -> Option<String> {
         super::rewrite_command(cmd, excluded, &[])
     }
@@ -1570,6 +1838,22 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_keeps_native_rg_after_an_in_command_config_assignment() {
+        assert_eq!(
+            rewrite_command_with_rg_config(
+                "export RIPGREP_CONFIG_PATH='./rg settings.conf' && rg needle . && grep needle .",
+                &[],
+                &[],
+                false,
+            ),
+            Some(
+                "export RIPGREP_CONFIG_PATH='./rg settings.conf' && rg needle . && bdo grep needle ."
+                    .into()
+            )
+        );
+    }
+
+    #[test]
     fn test_rewrite_tsc() {
         let commands = vec![
             "npm exec tsc",
@@ -1624,7 +1908,7 @@ mod tests {
     #[test]
     fn test_rewrite_rg_pattern() {
         assert_eq!(
-            rewrite_command_no_prefixes("rg \"fn main\"", &[]),
+            rewrite_command_with_rg_config("rg \"fn main\"", &[], &[], false),
             Some("bdo grep \"fn main\"".into())
         );
     }

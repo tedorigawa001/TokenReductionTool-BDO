@@ -2,7 +2,7 @@ use super::constants::{CLAUDE_DIR, CURSOR_DIR, GEMINI_DIR, SETTINGS_JSON, SETTIN
 use crate::core::bounded_read::{read_text, Links};
 use crate::core::stream::exec_capture;
 use crate::discover::lexer::{canonicalize_segment, split_for_permissions, CanonicalSegment};
-use crate::discover::registry::routed_command;
+use crate::discover::registry::route_for_rules;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -15,6 +15,8 @@ pub enum PermissionVerdict {
     Deny,
     /// An ask rule matched — rewrite the command but let Claude Code prompt the user.
     Ask,
+    /// The command cannot be evaluated against configured rules; ask about the original input.
+    Confirm,
     /// No rule matched — default to ask (matches Claude Code's least-privilege default).
     Default,
 }
@@ -61,6 +63,31 @@ pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
         allow_match,
         &transparent_prefixes,
     )
+}
+
+/// Whether a deny rule matches `cmd` only once bdo looks past a wrapper or
+/// prefix (`bdo proxy git push`, `timeout 5 git push`), and not as written.
+/// The host matches its rules against the command as written, so it would
+/// not apply that rule: the hook has to say `deny` itself.
+pub fn deny_hidden_from_host(cmd: &str, host: Host) -> bool {
+    let (deny_rules, _, _) = match host {
+        Host::Claude => load_permission_rules(),
+        Host::Cursor => load_cursor_rules(),
+        Host::Gemini => load_gemini_rules(),
+    };
+    !deny_matches_as_written(cmd, &deny_rules)
+}
+
+/// Whether a deny rule matches a segment of `cmd` as written, quoting aside.
+pub(crate) fn deny_matches_as_written(cmd: &str, deny_rules: &[String]) -> bool {
+    let cmd = &*crate::discover::lexer::remove_line_continuations(cmd);
+    split_compound_command(cmd).iter().any(|segment| {
+        let canonical = canonicalize_segment(segment);
+        deny_rules.iter().any(|pattern| {
+            command_matches_pattern(segment, pattern)
+                || command_matches_pattern(&canonical.text, pattern)
+        })
+    })
 }
 
 /// How an allow rule without a wildcard matches.
@@ -111,10 +138,16 @@ pub(crate) fn check_command_with_rules_matching(
     // `FOO=1 git push`, `command git push` and `git -C . push` run `git push`,
     // and the rewriter routes them as `git push`, so deny and ask rules judge
     // that command too.
-    let routed: Vec<String> = segments
+    let routes: Vec<_> = segments
         .iter()
-        .map(|s| routed_command(s, transparent_prefixes))
+        .map(|s| route_for_rules(s, transparent_prefixes))
         .collect();
+    let routed: Vec<String> = routes.iter().map(|r| r.text.clone()).collect();
+    // An opaque segment cannot be authorized against configured rules. With
+    // no rules to apply, leave the original decision to the host as usual.
+    let hides_a_command =
+        (!deny_rules.is_empty() || !ask_rules.is_empty() || !allow_rules.is_empty())
+            && routes.iter().any(|r| r.opaque);
     let inner: Vec<CanonicalSegment> = routed.iter().map(|s| canonicalize_segment(s)).collect();
     let restricted_by = |i: usize, rules: &[String]| {
         rules.iter().any(|pattern| {
@@ -130,6 +163,9 @@ pub(crate) fn check_command_with_rules_matching(
         if restricted_by(i, deny_rules) {
             return PermissionVerdict::Deny;
         }
+    }
+    if hides_a_command {
+        return PermissionVerdict::Confirm;
     }
 
     // Can't decompose substitution / file-target redirects — never auto-allow.

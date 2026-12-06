@@ -50,6 +50,9 @@ fn evaluate(cmd: &str, excluded: &[String], transparent_prefixes: &[String]) -> 
     if verdict == PermissionVerdict::Deny {
         return RewriteOutcome::Deny;
     }
+    if verdict == PermissionVerdict::Confirm {
+        return RewriteOutcome::Ask(cmd.to_string());
+    }
 
     if crate::discover::lexer::contains_unattestable_construct(cmd) {
         return RewriteOutcome::Passthrough;
@@ -178,7 +181,7 @@ mod tests {
             match verdict {
                 PermissionVerdict::Allow => 0,
                 PermissionVerdict::Deny => 2,
-                PermissionVerdict::Ask => 3,
+                PermissionVerdict::Ask | PermissionVerdict::Confirm => 3,
                 PermissionVerdict::Default => 3, // MUST be 3, not 0!
             }
         }

@@ -9,7 +9,8 @@ use crate::core::truncate::CAP_WARNINGS;
 use crate::core::utils::{exit_code_from_output, exit_code_from_status, resolved_command};
 use anyhow::{Context, Result};
 use std::ffi::OsString;
-use std::process::Command;
+use std::io::{self, Write};
+use std::process::{Command, Output};
 use std::process::Stdio;
 
 #[derive(Debug, Clone)]
@@ -136,34 +137,56 @@ fn run_diff(
         .any(|arg| arg == "--stat" || arg == "--numstat" || arg == "--shortstat");
 
     // Check if user wants compact diff (default Bushido behavior)
-    let wants_compact = !args.iter().any(|arg| arg == "--no-compact");
+    let wants_compact = !has_git_option(args, "--no-compact");
 
-    if wants_stat || !wants_compact || git_output_mode(args) {
+    // --no-index implies --exit-code: 1 means the files differ, not that a
+    // helper failed. Let Git produce the requested patch in a single run.
+    // -z is a byte protocol, including filenames that may not be UTF-8.
+    let byte_passthrough = has_git_option(args, "--no-index") || has_git_option(args, "-z");
+    if wants_stat || !wants_compact || byte_passthrough || git_output_mode(args) {
         // User wants stat, a mode bdo does not reshape, or explicitly no
         // compacting - pass through directly
-        let mut cmd = git_cmd(global_args);
+        let mut cmd = if byte_passthrough {
+            unfiltered_git_cmd(global_args)
+        } else {
+            git_cmd(global_args)
+        };
         cmd.arg("diff");
-        for arg in args {
-            if arg == "--no-compact" {
+        let options_end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            if i < options_end && arg == "--no-compact" {
                 continue; // Bushido flag, not a git flag
             }
             cmd.arg(arg);
         }
 
-        let result = exec_capture(&mut cmd).context("Failed to run git diff")?;
-        print_passthrough(&result, false);
+        if byte_passthrough {
+            return crate::core::runner::run_raw(cmd, "git diff", &args.join(" "));
+        }
+        let result = stream::exec_capture_bytes(&mut cmd).context("Failed to run git diff")?;
+        let stdout = String::from_utf8_lossy(&result.stdout);
 
         timer.track(
             &format!("git diff {}", args.join(" ")),
             &format!("bdo git diff {} (passthrough)", args.join(" ")),
-            &result.stdout,
-            &result.stdout,
+            &stdout,
+            &stdout,
         );
 
-        return Ok(result.exit_code);
+        return print_passthrough(&result, false);
     }
 
-    // Default Bushido behavior: stat first, then compacted diff
+    // Get the actual diff before any summary. Git may write a partial patch
+    // before reporting failure; in that case forward only Git's own output.
+    let mut diff_cmd = git_cmd(global_args);
+    diff_cmd.arg("diff").args(args);
+    let diff_result = stream::exec_capture_bytes(&mut diff_cmd).context("Failed to run git diff")?;
+    if !diff_result.status.success() {
+        return forward_git_output(&diff_result);
+    }
+    let diff_text = String::from_utf8_lossy(&diff_result.stdout);
+
+    // Default Bushido display: stat first, then compacted diff.
     let mut cmd = git_cmd(global_args);
     cmd.arg("diff").arg("--stat");
 
@@ -174,14 +197,7 @@ fn run_diff(
     let result = exec_capture(&mut cmd).context("Failed to run git diff")?;
 
     if !result.success() {
-        print_passthrough(&result, false);
-        timer.track(
-            &format!("git diff {}", args.join(" ")),
-            &format!("bdo git diff {}", args.join(" ")),
-            &result.stdout,
-            &result.stdout,
-        );
-        return Ok(result.exit_code);
+        return forward_git_output(&diff_result);
     }
 
     if verbose > 0 {
@@ -191,25 +207,10 @@ fn run_diff(
     // Print stat summary first
     println!("{}", result.stdout.trim());
 
-    // Now get actual diff but compact it
-    let mut diff_cmd = git_cmd(global_args);
-    diff_cmd.arg("diff");
-    for arg in args {
-        diff_cmd.arg(arg);
-    }
-
-    let diff_result = exec_capture(&mut diff_cmd).context("Failed to run git diff")?;
-    if !diff_result.success() {
-        // The stat run succeeded but the diff did not (an external diff
-        // tool failed, for example): report git's error and exit code.
-        eprint!("{}", diff_result.stderr);
-        return Ok(diff_result.exit_code);
-    }
-
     let mut final_output = result.stdout.clone();
-    if !diff_result.stdout.is_empty() {
+    if !diff_text.is_empty() {
         println!("\nChanges:");
-        let compacted = compact_diff(&diff_result.stdout, max_lines.unwrap_or(500));
+        let compacted = compact_diff(&diff_text, max_lines.unwrap_or(500));
         println!("{}", compacted);
         final_output.push_str("\nChanges:\n");
         final_output.push_str(&compacted);
@@ -218,7 +219,7 @@ fn run_diff(
     timer.track(
         &format!("git diff {}", args.join(" ")),
         &format!("bdo git diff {}", args.join(" ")),
-        &format!("{}\n{}", result.stdout, diff_result.stdout),
+        &format!("{}\n{}", result.stdout, diff_text),
         &final_output,
     );
 
@@ -231,6 +232,11 @@ fn run_show(
     verbose: u8,
     global_args: &[String],
 ) -> Result<i32> {
+    if has_git_option(args, "-z") {
+        let mut cmd = unfiltered_git_cmd(global_args);
+        cmd.arg("show").args(args);
+        return crate::core::runner::run_raw(cmd, "git show", &args.join(" "));
+    }
     let timer = tracking::TimedExecution::start();
 
     // If user wants --stat or --format only, pass through
@@ -252,28 +258,32 @@ fn run_show(
         for arg in args {
             cmd.arg(arg);
         }
-        let result = exec_capture(&mut cmd).context("Failed to run git show")?;
-        print_passthrough(&result, wants_blob_show);
+        let result = stream::exec_capture_bytes(&mut cmd).context("Failed to run git show")?;
+        let stdout = String::from_utf8_lossy(&result.stdout);
 
         timer.track(
             &format!("git show {}", args.join(" ")),
             &format!("bdo git show {} (passthrough)", args.join(" ")),
-            &result.stdout,
-            &result.stdout,
+            &stdout,
+            &stdout,
         );
 
-        return Ok(result.exit_code);
+        return print_passthrough(&result, wants_blob_show);
     }
 
-    // Get raw output for tracking
+    // Get the native output for tracking, or return it directly if Git fails.
     let mut raw_cmd = git_cmd(global_args);
     raw_cmd.arg("show");
     for arg in args {
         raw_cmd.arg(arg);
     }
-    let raw_output = exec_capture(&mut raw_cmd)
-        .map(|r| r.stdout)
-        .unwrap_or_default();
+    let raw_output = match stream::exec_capture_bytes(&mut raw_cmd) {
+        Ok(result) if !result.status.success() => return forward_git_output(&result),
+        Ok(result) => String::from_utf8_lossy(&result.stdout).into_owned(),
+        // This capture is only for tracking; exceeding its limit does not
+        // stop the compact view from trying its smaller helper commands.
+        Err(_) => String::new(),
+    };
 
     let pathspec_start = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
     let (options, pathspecs) = args.split_at(pathspec_start);
@@ -316,12 +326,13 @@ fn run_show(
     for arg in args {
         diff_cmd.arg(arg);
     }
-    let diff_result = exec_capture(&mut diff_cmd).context("Failed to run git show (diff)")?;
-    if !diff_result.success() {
-        eprint!("{}", diff_result.stderr);
-        return Ok(diff_result.exit_code);
+    let diff_result =
+        stream::exec_capture_bytes(&mut diff_cmd).context("Failed to run git show (diff)")?;
+    if !diff_result.status.success() {
+        return forward_git_output(&diff_result);
     }
-    let diff_text = diff_result.stdout.as_str();
+    let diff_text = String::from_utf8_lossy(&diff_result.stdout);
+    let diff_text = diff_text.as_ref();
 
     let stat = |formats: &[&str]| {
         let mut cmd = git_cmd(global_args);
@@ -349,7 +360,7 @@ fn run_show(
     }
     let mut file_headers = None;
     if !no_patch {
-        let merged = if !custom_stats && !diff_text.is_empty() && diff_result.success() {
+        let merged = if !custom_stats && !diff_text.is_empty() {
             stat(&["--numstat", "--shortstat", "-z"])
                 .ok()
                 .filter(|result| result.success())
@@ -412,6 +423,10 @@ fn run_show(
     Ok(0)
 }
 
+fn has_git_option(args: &[String], option: &str) -> bool {
+    args.iter().take_while(|arg| *arg != "--").any(|arg| arg == option)
+}
+
 /// Options that make `git diff` or `git show` print something other than a
 /// patch, report through the exit code, or write to a file. bdo's extra runs
 /// (`--stat`, `--no-patch`) clash with them or repeat their effect: `--check`
@@ -436,15 +451,22 @@ fn git_output_mode(args: &[String]) -> bool {
 
 /// Prints a passthrough run as git gave it: stdout even when git failed
 /// (`--check` and `--exit-code` report there), then stderr.
-fn print_passthrough(result: &CaptureResult, exact: bool) {
-    if exact {
-        print!("{}", result.stdout);
-    } else if !result.stdout.trim().is_empty() {
-        println!("{}", result.stdout.trim_end());
+fn print_passthrough(result: &Output, exact: bool) -> Result<i32> {
+    if exact || !result.status.success() {
+        return forward_git_output(result);
     }
-    if !result.stderr.trim().is_empty() {
-        eprint!("{}", result.stderr);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    if !stdout.trim().is_empty() {
+        println!("{}", stdout.trim_end());
     }
+    io::stderr().lock().write_all(&result.stderr)?;
+    Ok(0)
+}
+
+fn forward_git_output(output: &Output) -> Result<i32> {
+    io::stdout().lock().write_all(&output.stdout)?;
+    io::stderr().lock().write_all(&output.stderr)?;
+    Ok(stream::status_to_exit_code(output.status))
 }
 
 fn full_show_command(

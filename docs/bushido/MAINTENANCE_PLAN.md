@@ -1161,3 +1161,6 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   1 回の git 実行でそのまま通す（`git_output_mode`）。素通しの経路は、失敗時も stdout を出し、git の終了コードを
   返す。diff の実行が失敗したら、git の stderr と終了コードを返す。
 - **テスト**: `tests/git_show_diff_evidence.rs`（実 git）。7 件とも修正前のコードで失敗することを確認。
+- **追加修正**: `diff --no-index` と `diff/show -z` は Git を 1 回だけ実行してバイト列をそのまま転送する。
+  パッチ生成に失敗した場合は統計などを混ぜず、Git の標準出力・標準エラー・終了コードを返す。
+  同じ回帰テストで、未登録ファイルの比較・途中出力を伴う失敗・NUL 区切りを実 Git と比較する。

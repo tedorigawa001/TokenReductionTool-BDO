@@ -1,6 +1,7 @@
 //! Audits hook activity logs to show what commands were rewritten and when.
 
 use crate::core::time;
+use crate::core::utils::display_safe;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -152,13 +153,9 @@ pub fn run(since_days: u64, verbose: u8) -> Result<()> {
         let mut sorted_skips = skip_actions;
         sorted_skips.sort_by_key(|b| std::cmp::Reverse(b.1));
         for (action, count) in &sorted_skips {
-            let reason = action.strip_prefix("skip:").unwrap_or(action);
-            println!(
-                "  {}:{}{}",
-                reason,
-                " ".repeat(14 - reason.len().min(13)),
-                count
-            );
+            let reason = display_safe(action.strip_prefix("skip:").unwrap_or(action));
+            let width = reason.chars().count();
+            println!("  {}:{}{}", reason, " ".repeat(14 - width.min(13)), count);
         }
     }
 
@@ -169,7 +166,7 @@ pub fn run(since_days: u64, verbose: u8) -> Result<()> {
         let top: Vec<String> = sorted_cmds
             .iter()
             .take(5)
-            .map(|(cmd, count)| format!("{} ({})", cmd, count))
+            .map(|(cmd, count)| format!("{} ({})", display_safe(cmd), count))
             .collect();
         println!("Top commands: {}", top.join(", "));
     }

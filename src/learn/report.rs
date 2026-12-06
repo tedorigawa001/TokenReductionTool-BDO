@@ -1,6 +1,6 @@
 //! Formats and persists correction suggestions for the user.
 
-use crate::core::utils::ensure_project_path_safe;
+use crate::core::utils::{display_safe, ensure_project_path_safe};
 use crate::learn::detector::CorrectionRule;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -42,13 +42,15 @@ pub fn format_console_report(
 
         output.push_str(&format!(
             "{}{}  →  {}\n",
-            count_marker, rule.wrong_pattern, rule.right_pattern
+            count_marker,
+            display_safe(&rule.wrong_pattern),
+            display_safe(&rule.right_pattern)
         ));
 
         // Show error snippet (first line only)
         let error_line = rule.example_error.lines().next().unwrap_or("").trim();
         if !error_line.is_empty() {
-            output.push_str(&format!("     Error: {}\n", error_line));
+            output.push_str(&format!("     Error: {}\n", display_safe(error_line)));
         }
     }
 
@@ -367,5 +369,23 @@ mod tests {
         symlink(&project, &alias).unwrap();
         write_rules_file(&[], &alias).unwrap();
         assert!(project.join(RULES_PATH).is_file());
+    }
+
+    #[test]
+    fn test_format_console_report_escapes_control_characters() {
+        let rules = vec![CorrectionRule {
+            wrong_pattern: "git \u{1b}[2Jstatus".to_string(),
+            right_pattern: "git status\u{7}".to_string(),
+            error_type: ErrorType::UnknownFlag,
+            occurrences: 1,
+            base_command: "git".to_string(),
+            example_error: "error: \u{1b}]0;owned\u{7}".to_string(),
+        }];
+        let output = format_console_report(&rules, 1, 1, 30);
+        assert!(
+            !output.contains('\u{1b}') && !output.contains('\u{7}'),
+            "{output}"
+        );
+        assert!(output.contains("\\u{1b}[2Jstatus"), "{output}");
     }
 }

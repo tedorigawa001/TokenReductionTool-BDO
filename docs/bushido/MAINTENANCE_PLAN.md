@@ -675,8 +675,8 @@ v0.44.7〜v0.45.0 のローカルデータ保護で塞がなかった範囲。�
   **リリース手順の最後に「npm stage approve」が加わった**:
   タグ push → Release 完了 → `npm stage list bdo-cli` → `npm stage approve <id>`。
 - **リリース用トークンの期限**: `HOMEBREW_TAP_TOKEN`（homebrew-tap への
-  fine-grained PAT、Contents R/W）は期限付き。2026-11-04 更新、30日で失効するので
-  次の更新は 2026-12-04 より前（リリース前に確認）。失効すると
+  fine-grained PAT、Contents R/W）は期限付き。2026-12-04 更新、60日で失効するので
+  次の更新は 2027-02-02 より前（リリース前に確認）。失効すると
   `publish-homebrew-formula` が `Bad credentials` で落ちる → 再発行して
   `gh secret set HOMEBREW_TAP_TOKEN`、`gh run rerun <run-id> --failed`。
 
@@ -1070,3 +1070,23 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
 拒否ではなく承認待ちになった。`--deny` はフックから見えないので、Grok からの呼び出し（`GROK_HOOK_EVENT`、または
 `hookEventName` が `pre_tool_use`）では Claude・Cursor のフックとも書き換えない。Grok の対応は指示ファイルだけになる。
 モデルが自分で `bdo …` と書いた場合も Grok の deny ルールは当たらないので、ドキュメントに両方の形で書くよう記した。
+
+### 2026-12-06 — 先頭の `--` が落ちる（コード監査 1/8）
+
+4 領域に分けたコード監査（hooks、core、cmds 2 つ）で見つけた問題を、重大な順に 8 つの PR で直す。これが 1 つ目。
+
+- **問題**: clap は、末尾の引数の前に来た `--` を自分の区切りとして捨てる。`trailing_var_arg` の
+  サブコマンドは約 80 あり、戻していたのは `git diff` と cargo だけだった。`bdo git log -- --output=x` は
+  `git log --output=x` になってファイルを書き、`bdo git add -- -A` は `.env` までステージし、
+  `bdo git push -- --force origin main` は強制 push した。フックは書かれたままのコマンドで判定するので、
+  `Bash(git push --force:*)` の deny にも当たらなかった。pytest（`-- -p x`）や go test も同じ。
+- **修正**: clap に渡す前に、その `--` を 2 つにする（`args_utils::keep_leading_double_dash`）。clap は 1 つ目を
+  捨て、2 つ目を末尾の引数の先頭として残す。`--` を含むときだけ解析を 1 回増やす。
+  `bdo git stash -- <pathspec>` は `stash push -- <pathspec>` にする（`stash` は最初の値をサブコマンドとして
+  読むため、`git stash -- -p` が `git stash push -p` になっていた）。
+- **そのままにしたもの**: `proxy`・`run`・`err`・`test`・`summary`・`hook check` は、後ろが bdo が実行する
+  コマンドなので `--` は bdo の区切り。フックが書き換えた `--bdo-executable X --` の `--` も bdo の区切り。
+- **テスト**: `tests/leading_double_dash.rs`（実 git で log・show・add・push、引数を記録する偽の pytest と go）。
+  6 件とも修正前のコードで失敗することを確認。`main.rs` のテストは、末尾の引数を持つサブコマンドを全部たどり、
+  `-- -x` が届くことを確かめる（73 件。grep・wget・gh・glab・aws は `--` の後の値が最初の引数に入るので対象外）。
+- **ついでに**: 「リリース用トークンの期限」を更新した（2026-12-04 更新、60 日）。

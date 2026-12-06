@@ -648,6 +648,16 @@ impl CaptureResult {
 }
 
 pub fn exec_capture(cmd: &mut Command) -> Result<CaptureResult> {
+    let output = exec_capture_bytes(cmd)?;
+    Ok(CaptureResult {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        exit_code: status_to_exit_code(output.status),
+    })
+}
+
+/// Bounded capture for callers that need to forward the original bytes.
+pub(crate) fn exec_capture_bytes(cmd: &mut Command) -> Result<std::process::Output> {
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let prog = program_name(cmd);
@@ -676,10 +686,10 @@ pub fn exec_capture(cmd: &mut Command) -> Result<CaptureResult> {
         "child output exceeded the {} byte per-stream capture limit",
         EXEC_CAPTURE_LIMIT
     );
-    Ok(CaptureResult {
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        exit_code: status_to_exit_code(status),
+    Ok(std::process::Output {
+        stdout,
+        stderr,
+        status,
     })
 }
 

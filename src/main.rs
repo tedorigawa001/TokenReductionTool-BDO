@@ -76,7 +76,7 @@ struct Cli {
 
     /// Run as if bdo weren't there: no filtering (same as BDO_RAW=1).
     /// Put it before the subcommand: `bdo --raw git log`.
-    #[arg(long, global = true)]
+    #[arg(long)]
     raw: bool,
 }
 

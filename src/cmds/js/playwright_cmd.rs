@@ -2,7 +2,7 @@
 
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
-use crate::core::utils::{detect_package_manager, resolved_command, strip_ansi};
+use crate::core::utils::{npx_installed, strip_ansi};
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
@@ -244,26 +244,10 @@ fn extract_failures_regex(output: &str) -> Vec<TestFailure> {
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
-    // Skip `which playwright` — it can find pyenv shims or other non-Node
-    // binaries. Always resolve through the package manager.
-    let pm = detect_package_manager();
-    let mut cmd = match pm {
-        "pnpm" => {
-            let mut c = resolved_command("pnpm");
-            c.arg("exec").arg("--").arg("playwright");
-            c
-        }
-        "yarn" => {
-            let mut c = resolved_command("yarn");
-            c.arg("exec").arg("--").arg("playwright");
-            c
-        }
-        _ => {
-            let mut c = resolved_command("npx");
-            c.arg("--no-install").arg("--").arg("playwright");
-            c
-        }
-    };
+    // Skip `which playwright`: it can find pyenv shims or other non-Node
+    // binaries. `npx --no-install` finds the project's own copy and never
+    // goes through `yarn exec` or `pnpm exec` (see `package_manager_exec`).
+    let mut cmd = npx_installed("playwright");
 
     // Raw mode: the JSON reporter exists only for bdo's parser, so run the
     // user's arguments exactly as given.

@@ -358,26 +358,6 @@ pub fn count_tokens(text: &str) -> usize {
     text.split_whitespace().count()
 }
 
-/// Detect the package manager used in the current directory.
-/// Returns "pnpm", "yarn", or "npm" based on lockfile presence.
-///
-/// # Examples
-/// ```no_run
-/// use rtk::utils::detect_package_manager;
-/// let pm = detect_package_manager();
-/// // Returns "pnpm" if pnpm-lock.yaml exists, "yarn" if yarn.lock, else "npm"
-/// ```
-#[allow(dead_code)]
-pub fn detect_package_manager() -> &'static str {
-    if std::path::Path::new("pnpm-lock.yaml").exists() {
-        "pnpm"
-    } else if std::path::Path::new("yarn.lock").exists() {
-        "yarn"
-    } else {
-        "npm"
-    }
-}
-
 /// A command string for the platform shell: `sh -c` or `cmd /C`.
 pub fn shell_command(command: &str) -> Command {
     let (shell, flag) = if cfg!(windows) {
@@ -400,26 +380,15 @@ pub fn npx_installed(tool: &str) -> Command {
     c
 }
 
-/// Build a Command using the detected package manager's exec mechanism.
-/// Returns a Command ready to have tool-specific args appended.
+/// The tool itself when it is on PATH, otherwise `npx --no-install`, which
+/// finds it in `node_modules/.bin`. Never `yarn exec` or `pnpm exec`: chosen
+/// by a repository's lockfile, they run a repository's `yarnPath` script or
+/// download the pnpm version its `packageManager` names.
 pub fn package_manager_exec(tool: &str) -> Command {
     if tool_exists(tool) {
         resolved_command(tool)
     } else {
-        let pm = detect_package_manager();
-        match pm {
-            "pnpm" => {
-                let mut c = resolved_command("pnpm");
-                c.arg("exec").arg("--").arg(tool);
-                c
-            }
-            "yarn" => {
-                let mut c = resolved_command("yarn");
-                c.arg("exec").arg("--").arg(tool);
-                c
-            }
-            _ => npx_installed(tool),
-        }
+        npx_installed(tool)
     }
 }
 
@@ -681,14 +650,6 @@ mod tests {
         assert_eq!(format_cpt(-0.000001), "$0.00/MTok"); // negative
         assert_eq!(format_cpt(f64::INFINITY), "$0.00/MTok"); // infinite
         assert_eq!(format_cpt(f64::NAN), "$0.00/MTok"); // NaN
-    }
-
-    #[test]
-    fn test_detect_package_manager_default() {
-        // In the test environment (rtk repo), there's no JS lockfile
-        // so it should default to "npm"
-        let pm = detect_package_manager();
-        assert!(["pnpm", "yarn", "npm"].contains(&pm));
     }
 
     #[test]

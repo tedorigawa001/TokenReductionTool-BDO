@@ -936,15 +936,25 @@ fn run_repo(args: &[String], _verbose: u8, _ultra_compact: bool) -> Result<i32> 
     if subcommand != "view" {
         return run_passthrough("gh", "repo", args);
     }
-    let mut cmd = resolved_command("gh");
-    cmd.arg("repo").arg("view");
-    for arg in rest_args {
-        cmd.arg(arg);
+    // gh's own output (web, jq, template, its JSON, another branch's README,
+    // help) goes through unchanged.
+    let wants_gh_output = view_wants_gh_output(rest_args)
+        || rest_args.iter().any(|a| {
+            matches!(a.as_str(), "-b" | "--branch" | "-h" | "--help")
+                || a.starts_with("--branch=")
+                || (a.starts_with("-b") && a.len() > 2)
+        });
+    if wants_gh_output {
+        return run_passthrough("gh", "repo", args);
     }
-    cmd.args([
+    // bdo's `--json` goes before the user's arguments, so a `--` among them
+    // cannot turn it into a positional argument.
+    let mut cmd = resolved_command("gh");
+    cmd.arg("repo").arg("view").args([
         "--json",
         "name,owner,description,url,stargazerCount,forkCount,isPrivate",
     ]);
+    cmd.args(rest_args);
     run_gh_json(cmd, "repo view", format_repo_view)
 }
 

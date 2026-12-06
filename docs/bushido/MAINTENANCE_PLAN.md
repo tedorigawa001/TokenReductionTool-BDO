@@ -1176,3 +1176,20 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   置き換える（マルチバイト文字はそのまま）。
 - **テスト**: `tests/display_safety.rs`（4 件とも修正前のコードで失敗することを確認）。`display_safe`、
   `learn`、`discover` の単体テスト。
+
+### 2026-12-06 — 秘密情報のマスク漏れ（コード監査 7/8）
+
+- **問題**: 追跡 DB・tee ファイル・フックのログに保存する前のマスク（`core/redact.rs`）に漏れがあった。
+  - `Authorization` は Bearer・Basic・Token だけ。Digest、AWS4-HMAC-SHA256、ApiKey、スキームなし、
+    `Proxy-Authorization` は残った。`X-Access-Key`・`X-Secret-Key`・`X-Session-Key` などの独自ヘッダーも。
+  - URL は `user:password@` だけ。`https://<token>@host` と `?auth=`・`?apikey=` は残った。
+  - 環境変数は `API_KEY`・`ACCESS_KEY`・`SECRET_KEY`・`PRIVATE_KEY` だけ。`STRIPE_KEY`・`DB_PASS`・
+    `MYSQL_PWD` などは残った。
+  - `sshpass -p`、`redis-cli -a`、curl の `--oauth2-bearer`・`-U`/`--proxy-user` は残った。
+- **修正**: 上をすべてマスクする。`Authorization` は Cookie と同じく、スキーム名を残してヘッダーの残りを
+  （引用符の中なら閉じ引用符まで、それ以外は行末まで）マスク。URL のユーザー情報だけのトークンは、英数字と
+  `_` が 20 文字以上のときだけ（`git@`・`alice@` は残す）。`-p` はほとんどのツールでポートかフラグなので、
+  `sshpass` と `redis-cli` に限る。
+- **テスト**: `redact.rs` の単体テスト 6 件（すべて修正前のコードで失敗することを確認）。マスクしない例
+  （`ssh://git@`、`?author=`、`MAX_TOKENS=4096`、`git log -p`、`ssh -p 2222` など）も確認する。
+- **既知**: `PWD=/path` は以前から `pwd=` の代入ルールでマスクされる（今回は変えていない）。

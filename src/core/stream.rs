@@ -244,6 +244,75 @@ pub fn status_to_exit_code(status: std::process::ExitStatus) -> i32 {
 // ISSUE #897: ChildGuard RAII prevents zombie processes that caused kernel panic
 pub const RAW_CAP: usize = 10_485_760; // 10 MiB
 
+/// The lines of a child's output, as [`BufRead::lines`] gives them, but read to
+/// the end whatever they contain.
+///
+/// `lines()` returns an error for a line that is not UTF-8, and the readers
+/// here stopped at the first one: the rest of the output was lost, and the
+/// child, writing into a pipe nobody read, was killed by SIGPIPE. A line that
+/// is not UTF-8 is converted lossily instead. A line longer than `max` bytes
+/// keeps its first `max` bytes; the rest is read and dropped, so one line
+/// without a newline cannot take unbounded memory.
+pub(crate) struct LossyLines<R> {
+    reader: R,
+    max: usize,
+    done: bool,
+}
+
+pub(crate) fn lossy_lines<R: BufRead>(reader: R, max: usize) -> LossyLines<R> {
+    LossyLines {
+        reader,
+        max,
+        done: false,
+    }
+}
+
+impl<R: BufRead> Iterator for LossyLines<R> {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        if self.done {
+            return None;
+        }
+        let mut line = Vec::new();
+        let mut read_any = false;
+        loop {
+            let available = match self.reader.fill_buf() {
+                Ok(buf) => buf,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.done = true;
+                    break;
+                }
+            };
+            if available.is_empty() {
+                self.done = true;
+                break;
+            }
+            read_any = true;
+            let newline = available.iter().position(|&b| b == b'\n');
+            let chunk = &available[..newline.unwrap_or(available.len())];
+            let room = self.max.saturating_sub(line.len());
+            line.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            let used = chunk.len() + usize::from(newline.is_some());
+            self.reader.consume(used);
+            if newline.is_some() {
+                break;
+            }
+        }
+        if !read_any {
+            return None;
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        Some(match String::from_utf8(line) {
+            Ok(text) => text,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        })
+    }
+}
+
 /// Name of the program a `Command` will launch, for user-facing error messages.
 fn program_name(cmd: &Command) -> String {
     cmd.get_program().to_string_lossy().into_owned()
@@ -309,10 +378,7 @@ pub fn run_streaming(
             Some(std::thread::spawn(move || {
                 let mut writer = BufWriter::new(child_stdin);
                 let stdin_handle = io::stdin();
-                for line in BufReader::new(stdin_handle.lock())
-                    .lines()
-                    .map_while(Result::ok)
-                {
+                for line in lossy_lines(BufReader::new(stdin_handle.lock()), RAW_CAP) {
                     if let Some(out) = filter.feed_line(&line) {
                         if writeln!(writer, "{}", out).is_err() {
                             break;
@@ -355,7 +421,7 @@ pub fn run_streaming(
         let (tx, rx) = mpsc::channel();
         let tx_out = tx.clone();
         let stdout_thread = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in lossy_lines(BufReader::new(stdout), RAW_CAP) {
                 if tx_out.send(StreamLine::Stdout(line)).is_err() {
                     break;
                 }
@@ -363,7 +429,7 @@ pub fn run_streaming(
         });
         let tx_err = tx;
         let stderr_thread = std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            for line in lossy_lines(BufReader::new(stderr), RAW_CAP) {
                 if tx_err.send(StreamLine::Stderr(line)).is_err() {
                     break;
                 }
@@ -459,7 +525,7 @@ pub fn run_streaming(
         let stderr_thread = std::thread::spawn(move || -> String {
             let mut raw_err = String::new();
             let mut capped = false;
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            for line in lossy_lines(BufReader::new(stderr), RAW_CAP) {
                 if raw_err.len() + line.len() < RAW_CAP {
                     raw_err.push_str(&line);
                     raw_err.push('\n');
@@ -478,7 +544,7 @@ pub fn run_streaming(
                 FilterMode::Passthrough => unreachable!("handled by early-return above"),
                 FilterMode::Streaming(_) => unreachable!("handled by is_streaming branch"),
                 FilterMode::Buffered(filter_fn) => {
-                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    for line in lossy_lines(BufReader::new(stdout), RAW_CAP) {
                         if raw_stdout.len() + line.len() < RAW_CAP {
                             raw_stdout.push_str(&line);
                             raw_stdout.push('\n');
@@ -503,7 +569,7 @@ pub fn run_streaming(
                     }
                 }
                 FilterMode::CaptureOnly => {
-                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    for line in lossy_lines(BufReader::new(stdout), RAW_CAP) {
                         if raw_stdout.len() + line.len() < RAW_CAP {
                             raw_stdout.push_str(&line);
                             raw_stdout.push('\n');
@@ -634,6 +700,69 @@ fn read_bounded<R: Read>(mut reader: R, limit: usize) -> io::Result<(Vec<u8>, bo
         exceeded |= keep < read;
     }
     Ok((output, exceeded))
+}
+
+/// What [`capture_or_forward`] did with a stream.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Capture {
+    /// The whole stream, which fit within the limit.
+    Whole(Vec<u8>),
+    /// The stream outgrew the limit and was written, all of it, to `out`.
+    Forwarded,
+}
+
+/// Keeps up to `limit` bytes of `reader`. If the stream is longer, writes what
+/// it kept to `out` and copies the rest straight through, so memory stays
+/// bounded and no byte is lost. The reader is always read to the end, even
+/// when `out` is closed, so the child is never killed by SIGPIPE.
+pub(crate) fn capture_or_forward<R: Read, W: Write>(
+    mut reader: R,
+    limit: usize,
+    mut out: W,
+) -> io::Result<Capture> {
+    let mut kept = Vec::with_capacity(limit.min(64 * 1024));
+    let mut forwarding = false;
+    let mut out_open = true;
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if !forwarding && kept.len() + read <= limit {
+            kept.extend_from_slice(&chunk[..read]);
+            continue;
+        }
+        if !forwarding {
+            forwarding = true;
+            out_open = write_or_close(&mut out, &kept)?;
+            kept = Vec::new();
+        }
+        if out_open {
+            out_open = write_or_close(&mut out, &chunk[..read])?;
+        }
+    }
+    if !forwarding {
+        return Ok(Capture::Whole(kept));
+    }
+    if out_open {
+        match out.flush() {
+            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(Capture::Forwarded)
+}
+
+/// Writes `bytes`; returns `false` once the reader of `out` has gone away.
+fn write_or_close<W: Write>(out: &mut W, bytes: &[u8]) -> io::Result<bool> {
+    match out.write_all(bytes) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -1255,5 +1384,67 @@ pub(crate) mod tests {
         let result = run_line_filter(&mut f, "DROP a\nDROP b\nkeep\n", 0);
         // Only "keep" was observed, so summary says "1 kept"
         assert!(result.contains("demo: 1 kept"), "got: {}", result);
+    }
+
+    fn lines_of(bytes: &[u8], max: usize) -> Vec<String> {
+        // A tiny buffer makes lines cross fill_buf boundaries.
+        lossy_lines(BufReader::with_capacity(3, bytes), max).collect()
+    }
+
+    #[test]
+    fn lossy_lines_reads_past_invalid_utf8() {
+        assert_eq!(
+            lines_of(b"ok\nbad \xff\xfe\nafter\n", 1024),
+            vec!["ok", "bad \u{fffd}\u{fffd}", "after"]
+        );
+    }
+
+    #[test]
+    fn lossy_lines_matches_lines_on_valid_text() {
+        let text = "a\r\n\n\nlast without newline";
+        let expected: Vec<String> = text.lines().map(str::to_string).collect();
+        assert_eq!(lines_of(text.as_bytes(), 1024), expected);
+        assert_eq!(lines_of(b"", 1024), Vec::<String>::new());
+        assert_eq!(lines_of(b"one\n", 1024), vec!["one"]);
+    }
+
+    #[test]
+    fn lossy_lines_caps_a_long_line_and_keeps_going() {
+        assert_eq!(lines_of(b"0123456789\nnext\n", 4), vec!["0123", "next"]);
+    }
+
+    #[test]
+    fn capture_or_forward_keeps_a_stream_within_the_limit() {
+        let mut out = Vec::new();
+        let got = capture_or_forward(&b"hello"[..], 5, &mut out).unwrap();
+        assert_eq!(got, Capture::Whole(b"hello".to_vec()));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn capture_or_forward_passes_a_long_stream_through_whole() {
+        let input: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        let mut out = Vec::new();
+        let got = capture_or_forward(&input[..], 1000, &mut out).unwrap();
+        assert_eq!(got, Capture::Forwarded);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn capture_or_forward_drains_after_the_reader_goes_away() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let input = vec![b'x'; 100_000];
+        let mut reader = &input[..];
+        let got = capture_or_forward(&mut reader, 10, Closed).unwrap();
+        assert_eq!(got, Capture::Forwarded);
+        assert!(reader.is_empty(), "the stream was not read to the end");
     }
 }

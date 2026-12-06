@@ -1090,3 +1090,20 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   6 件とも修正前のコードで失敗することを確認。`main.rs` のテストは、末尾の引数を持つサブコマンドを全部たどり、
   `-- -x` が届くことを確かめる（73 件。grep・wget・gh・glab・aws は `--` の後の値が最初の引数に入るので対象外）。
 - **ついでに**: 「リリース用トークンの期限」を更新した（2026-12-04 更新、60 日）。
+
+### 2026-12-06 — 不正な UTF-8 で読み取りが止まる（コード監査 4/8）
+
+- **問題 1**: 子プロセスの出力を `BufRead::lines().map_while(Result::ok)` で読んでいた。`lines()` は UTF-8 で
+  ない行でエラーを返すので、最初のバイナリ行で読むのをやめていた。その後の出力は失われ（バイナリ行の後の
+  pytest の失敗が出ない）、書き続ける子はパイプが詰まって SIGPIPE で死に、成功した実行が exit 141 になった。
+- **修正 1**: `stream::lossy_lines` でバイト単位に読み、UTF-8 でない行は置換文字に変えて最後まで読む。
+  1 行は `RAW_CAP`（10 MiB）までで、超えた分は読み捨てる（改行のない巨大な行でメモリが増えない）。
+  `run_streaming` の stdout・stderr・stdin の読み取りをすべて置き換えた。
+- **問題 2**: TOML フィルタの経路（`run_fallback`）は `.output()` で出力を丸ごとメモリに持っていた。監査では
+  300 MB の出力で RSS が約 1.2 GB に達した。
+- **修正 2**: `stream::capture_or_forward` で `RAW_CAP` まで保持し、超えたらそれまでの分を書き出して残りを
+  そのまま流す。その場合フィルタはかけず、`[bdo] output exceeds 10 MiB — passed through unfiltered` を
+  stderr に出す。終了コードは子のもの。出力先が閉じても子の出力は最後まで読む。
+- **テスト**: `tests/invalid_utf8_output.rs`（偽の pytest・go・make）。4 件とも修正前のコードで失敗することを
+  確認。`stream.rs` に `lossy_lines`（不正 UTF-8、CRLF、空行、改行なしの末尾、長い行）と
+  `capture_or_forward`（上限内、上限超え、出力先が閉じた場合）の単体テスト。

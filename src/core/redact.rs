@@ -5,9 +5,10 @@
 //! and raw output entering tee recovery files ([`crate::core::tee`]).
 //!
 //! Only high-confidence secret formats are masked (well-known token
-//! prefixes, Authorization/Cookie headers, `password=`-style and
-//! `*_TOKEN=`-style assignments, secret-named flags, URL userinfo passwords,
-//! webhook and signed URLs, private key blocks). bdo's fail-safe philosophy means normal data must survive
+//! prefixes, Authorization (any scheme)/Cookie headers, `password=`-style
+//! and `*_TOKEN=`/`*_KEY=`/`*_PASS=`-style assignments, secret-named flags,
+//! `sshpass -p`/`redis-cli -a`, URL userinfo passwords and tokens, webhook,
+//! signed and `?auth=` URLs, private key blocks). bdo's fail-safe philosophy means normal data must survive
 //! untouched: a missed secret is still protected by the 0600/0700
 //! permissions layer, while a false positive would corrupt recovery data,
 //! so patterns err on the side of NOT matching.
@@ -77,12 +78,12 @@ macro_rules! shell_word {
 }
 macro_rules! env_prefix {
     () => {
-        r#"\b((?:[A-Z][A-Z0-9_]*)?(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|CREDENTIALS?)="#
+        r#"\b((?:(?:[A-Z][A-Z0-9_]*)?(?:TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|CREDENTIALS?)|[A-Z][A-Z0-9_]*_(?:KEY|PASS|PWD))="#
     };
 }
 macro_rules! flag_prefix {
     () => {
-        r"(?i)(--(?:password|passwd|token|api[-_]?key|secret|client[-_]secret|access[-_]token|auth[-_]token)\s+"
+        r"(?i)(--(?:password|passwd|token|api[-_]?key|secret|client[-_]secret|access[-_]token|auth[-_]token|oauth2[-_]bearer)\s+"
     };
 }
 macro_rules! mysql_prefix {
@@ -92,12 +93,17 @@ macro_rules! mysql_prefix {
 }
 macro_rules! curl_user_prefix {
     () => {
-        r#"(\bcurl\b[^\n|;&]*?\s(?:-u(?:=|\s+)?|--user(?:=|\s+))"#
+        r#"(\bcurl\b[^\n|;&]*?\s(?:-[uU](?:=|\s+)?|--(?:proxy-)?user(?:=|\s+))"#
+    };
+}
+macro_rules! tool_password_prefix {
+    () => {
+        r"(\b(?:sshpass\b[^\n|;&]*?\s-p|redis-cli\b[^\n|;&]*?\s-a)\s+"
     };
 }
 macro_rules! assignment_prefix {
     () => {
-        r#"(?i)\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|pwd|secret|token)["']?\s*[=:]\s*"#
+        r#"(?i)\b((?:api[_-]?key|(?:access|secret|session|private)[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|pwd|secret|token)["']?\s*[=:]\s*"#
     };
 }
 
@@ -216,11 +222,26 @@ const RULES: &[Rule] = &[
         pattern: r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
         mask: Mask::Full,
     },
-    // Authorization headers: keep the scheme, mask the credential
+    // Authorization headers, whatever the scheme (Digest and AWS4 values
+    // span several words) or with none: keep the scheme word, mask the rest
+    // of the header. As with Cookie below: to the closing quote of a quoted
+    // argument, otherwise to the end of the line.
     Rule {
         requires: &[],
         triggers: &["authorization"],
-        pattern: r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+)\S+",
+        pattern: r"(?i)('(?:proxy-)?authorization\s*:\s*(?:[a-z][a-z0-9._-]*\s+)?)[^'\n]+",
+        mask: Mask::KeepPrefix,
+    },
+    Rule {
+        requires: &[],
+        triggers: &["authorization"],
+        pattern: r#"(?i)("(?:proxy-)?authorization\s*:\s*(?:[a-z][a-z0-9._-]*\s+)?)(?:\\.|[^"\\\n])+"#,
+        mask: Mask::KeepPrefix,
+    },
+    Rule {
+        requires: &[],
+        triggers: &["authorization"],
+        pattern: r#"(?im)((?:^|[^'"\w])(?:proxy-)?authorization\s*:\s*(?:[a-z][a-z0-9._-]*\s+)?)[^\n]+"#,
         mask: Mask::KeepPrefix,
     },
     // Cookie headers carry session credentials: mask the whole value, which
@@ -267,11 +288,20 @@ const RULES: &[Rule] = &[
         pattern: r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]*:)[^/\s@]+@",
         mask: Mask::KeepPrefixThenAt,
     },
+    // A token used as the whole userinfo (`https://<token>@host`): a run of
+    // 20+ letters, digits or `_`. User names (`git@`, `alice@`, names with
+    // `-` or `.`) are shorter or not of that shape and stay.
+    Rule {
+        requires: &["@"],
+        triggers: &["://"],
+        pattern: r"(?i)\b([a-z][a-z0-9+.-]*://)[a-z0-9_]{20,}@",
+        mask: Mask::KeepPrefixThenAt,
+    },
     // Signed-URL credentials (AWS presigned, Azure SAS)
     Rule {
         requires: &[],
-        triggers: &["sig=", "signature=", "x-amz-"],
-        pattern: r#"(?i)([?&](?:x-amz-signature|x-amz-security-token|x-amz-credential|sig|signature)=)[^&\s"']+"#,
+        triggers: &["sig=", "signature=", "x-amz-", "auth=", "apikey="],
+        pattern: r#"(?i)([?&](?:x-amz-signature|x-amz-security-token|x-amz-credential|sig|signature|auth|apikey)=)[^&\s"']+"#,
         mask: Mask::KeepPrefix,
     },
     // Environment-style assignments whose NAME ends in a secret word:
@@ -286,6 +316,8 @@ const RULES: &[Rule] = &[
             "password=",
             "passwd=",
             "_key=",
+            "_pass=",
+            "_pwd=",
             "apikey=",
             "credential",
         ],
@@ -306,6 +338,7 @@ const RULES: &[Rule] = &[
             "--client",
             "--access",
             "--auth",
+            "--oauth2",
         ],
         pattern: concat!(flag_prefix!(), shell_value!()),
         mask: Mask::ShellWord { allow_dash: false },
@@ -327,13 +360,24 @@ const RULES: &[Rule] = &[
         pattern: concat!(curl_user_prefix!(), shell_word!()),
         mask: Mask::CurlUser,
     },
+    // `sshpass -p PASSWORD` and `redis-cli -a PASSWORD`: the password is the
+    // next word. (`-p` alone is a port or a flag for most tools, so only
+    // these two are matched.)
+    Rule {
+        requires: &[],
+        triggers: &["sshpass", "redis-cli"],
+        pattern: concat!(tool_password_prefix!(), shell_value!()),
+        mask: Mask::ShellWord { allow_dash: true },
+    },
     // key=value / key: value assignments for well-known secret names. Leading
     // \b keeps compound words like `input_tokens:` out (no word boundary
     // after `_`), and the mandatory [=:] right after the name keeps plurals
     // like `tokens:` out.
     Rule {
         requires: &[],
-        triggers: &["api", "token", "secret", "password", "passwd", "pwd"],
+        triggers: &[
+            "api", "token", "secret", "password", "passwd", "pwd", "access", "session", "private",
+        ],
         pattern: concat!(assignment_prefix!(), shell_value!()),
         mask: Mask::ShellWord { allow_dash: true },
     },
@@ -949,5 +993,124 @@ mod tests {
     fn test_no_match_returns_borrowed() {
         let input = "git log --oneline -5";
         assert!(matches!(redact_secrets(input), Cow::Borrowed(_)));
+    }
+
+    // ── Gaps found by the code audit (2026-12-06) ──
+
+    #[test]
+    fn test_authorization_with_any_scheme_or_none() {
+        for (input, secret) in [
+            (
+                r#"curl -H 'Authorization: Digest username="u", response="d41d8cd98f00b204"' x"#,
+                "d41d8cd98f00b204",
+            ),
+            (
+                "curl -H \"Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/2026, Signature=fe5f80f77d5fa3be\" x",
+                "fe5f80f77d5fa3be",
+            ),
+            ("curl -H 'Authorization: ApiKey k3y_v4lu3_0123' x", "k3y_v4lu3_0123"),
+            ("curl -H 'Authorization: rawsecretvalue99' x", "rawsecretvalue99"),
+            (
+                "> Proxy-Authorization: Negotiate YIIGhgYJKoZIhvcSAQICAQBuggZ1",
+                "YIIGhgYJKoZIhvcSAQICAQBuggZ1",
+            ),
+        ] {
+            assert_masked(input, secret);
+        }
+        // The scheme is kept so the line still says what kind of auth it was.
+        let out = redact_secrets(
+            "curl -H 'Authorization: Digest username=\"u\", response=\"abc123456\"' x",
+        );
+        assert!(out.contains("Authorization: Digest [REDACTED]' x"), "{out}");
+    }
+
+    #[test]
+    fn test_custom_auth_headers() {
+        for (input, secret) in [
+            ("curl -H 'X-Access-Key: 9f8e7d6c5b4a' x", "9f8e7d6c5b4a"),
+            ("curl -H 'X-Secret-Key: 9f8e7d6c5b4a' x", "9f8e7d6c5b4a"),
+            ("curl -H 'X-Session-Key: 9f8e7d6c5b4a' x", "9f8e7d6c5b4a"),
+        ] {
+            assert_masked(input, secret);
+        }
+    }
+
+    #[test]
+    fn test_url_userinfo_token_without_password() {
+        assert_masked(
+            "git clone https://a1b2c3d4e5f6a7b8c9d0e1f2@git.example.com/o/r",
+            "a1b2c3d4e5f6a7b8c9d0e1f2",
+        );
+        // An ordinary user name stays.
+        for kept in [
+            "git clone ssh://git@github.com/o/r",
+            "git clone https://alice@example.com/o/r",
+            "open https://build-bot-2024-automation@example.com/",
+        ] {
+            assert_eq!(redact_secrets(kept), kept);
+        }
+    }
+
+    #[test]
+    fn test_auth_query_parameters() {
+        for (input, secret) in [
+            (
+                "curl 'https://api.example.com/v1?auth=9f8e7d6c5b4a3210'",
+                "9f8e7d6c5b4a3210",
+            ),
+            (
+                "curl 'https://x.example.com/?a=1&apikey=9f8e7d6c5b4a3210'",
+                "9f8e7d6c5b4a3210",
+            ),
+        ] {
+            assert_masked(input, secret);
+        }
+        let kept = "curl 'https://example.com/?author=alice&key=page'";
+        assert_eq!(redact_secrets(kept), kept);
+    }
+
+    #[test]
+    fn test_key_and_pass_variables() {
+        for name in [
+            "STRIPE_KEY",
+            "ENCRYPTION_KEY",
+            "DB_PASS",
+            "SMTP_PASS",
+            "MYSQL_PWD",
+        ] {
+            assert_masked(&format!("{name}=s3cr3tv4lu3 make"), "s3cr3tv4lu3");
+        }
+        for kept in [
+            "MAX_TOKENS=4096 run",
+            "KEYBOARD=us make",
+            "PRIMARY_KEY=id make",
+        ] {
+            assert_eq!(redact_secrets(kept), kept);
+        }
+    }
+
+    #[test]
+    fn test_password_flags_of_common_tools() {
+        for (input, secret) in [
+            ("sshpass -p 'hunter2pw' ssh host", "hunter2pw"),
+            ("sshpass -p hunter2pw ssh host", "hunter2pw"),
+            ("redis-cli -a hunter2pw ping", "hunter2pw"),
+            (
+                "curl --oauth2-bearer 9f8e7d6c5b4a3210 x",
+                "9f8e7d6c5b4a3210",
+            ),
+            ("curl --proxy-user alice:hunter2pw x", "hunter2pw"),
+            ("curl -U alice:hunter2pw x", "hunter2pw"),
+        ] {
+            assert_masked(input, secret);
+        }
+        for kept in [
+            "git log -p main",
+            "ssh -p 2222 host",
+            "mkdir -p a/b",
+            "curl -U alice x",
+        ] {
+            assert_eq!(redact_secrets(kept), kept);
+        }
     }
 }

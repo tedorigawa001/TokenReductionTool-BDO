@@ -1090,3 +1090,15 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   6 件とも修正前のコードで失敗することを確認。`main.rs` のテストは、末尾の引数を持つサブコマンドを全部たどり、
   `-- -x` が届くことを確かめる（73 件。grep・wget・gh・glab・aws は `--` の後の値が最初の引数に入るので対象外）。
 - **ついでに**: 「リリース用トークンの期限」を更新した（2026-12-04 更新、60 日）。
+
+### 2026-12-06 — rg の設定ファイルからの `--pre`（コード監査 2/8）
+
+- **問題**: rg は `RIPGREP_CONFIG_PATH` が指すファイルからもオプションを読む。grep はこの変数を読まない。
+  `export RIPGREP_CONFIG_PATH=./rgcfg && grep -rn x .` をフックが `… && bdo grep …` に書き換えると、
+  リポジトリに置いた設定ファイルの `--pre=<program>` を rg が実行した（2026-10-31 の修正は argv だけを見ていた）。
+  自分でこの変数を設定している利用者にも、その設定（`--hidden`、`--max-columns` など）が grep の結果に効いていた。
+- **修正**: rg には必ず `--no-config` を付ける（通常、`--raw` とも `build_rg_args` を通る）。
+  フックが `RIPGREP_CONFIG_PATH` を検出した場合、利用者の設定を維持するため `rg` は書き換えない。
+- **テスト**: `tests/grep_exec_flags.rs` に、`--pre=/bin/rm` を書いた設定ファイルで rm が走らないことを追加
+  （修正前のコードで失敗を確認）。Windows CI でも実行される `tests/raw_grep.rs` では、
+  検索件数を変える設定を置いても、通常・raw の `bdo grep` の結果が変わらないことを確認する。

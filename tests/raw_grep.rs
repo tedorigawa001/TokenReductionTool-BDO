@@ -37,6 +37,12 @@ impl Fixture {
     }
 
     fn bdo(&self, args: &[&str], raw_env: bool) -> Output {
+        self.bdo_command(args, raw_env)
+            .output()
+            .expect("run bdo grep with isolated PATH")
+    }
+
+    fn bdo_command(&self, args: &[&str], raw_env: bool) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bdo"));
         cmd.current_dir(self.dir.path())
             .args(args)
@@ -49,7 +55,7 @@ impl Fixture {
         if raw_env {
             cmd.env("BDO_RAW", "1");
         }
-        cmd.output().expect("run bdo grep with isolated PATH")
+        cmd
     }
 
     fn expected(&self, pattern: &str) -> Output {
@@ -92,6 +98,48 @@ fn raw_grep_without_native_grep_keeps_every_match_in_full() {
     );
     let actual = fixture.bdo(&["--raw", "grep", "needle", "input with spaces.rs"], false);
     assert_same_output(&actual, &expected);
+}
+
+#[test]
+fn bdo_grep_ignores_ripgrep_config_even_without_native_grep() {
+    let fixture = Fixture::new();
+    let path = "input with spaces.rs";
+    let config = fixture.dir.path().join("rg settings.conf");
+    fs::write(&config, "--max-count=1\n").unwrap();
+
+    // Confirm this config actually affects native rg on the test platform.
+    let native = Command::new(&fixture.rg)
+        .current_dir(fixture.dir.path())
+        .args(["needle", path])
+        .env("RIPGREP_CONFIG_PATH", &config)
+        .output()
+        .unwrap();
+    assert!(native.status.success(), "{native:?}");
+    assert_eq!(String::from_utf8_lossy(&native.stdout).lines().count(), 1);
+
+    let expected = fixture.expected("needle");
+    assert!(expected.status.success(), "{expected:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&expected.stdout).lines().count(),
+        300
+    );
+    let raw = fixture
+        .bdo_command(&["--raw", "grep", "needle", path], false)
+        .env("RIPGREP_CONFIG_PATH", &config)
+        .output()
+        .unwrap();
+    assert_same_output(&raw, &expected);
+
+    let args = ["grep", "needle", path, "-c"];
+    let expected_count = fixture.bdo(&args, false);
+    assert!(expected_count.status.success(), "{expected_count:?}");
+    assert!(String::from_utf8_lossy(&expected_count.stdout).contains("300"));
+    let count = fixture
+        .bdo_command(&args, false)
+        .env("RIPGREP_CONFIG_PATH", &config)
+        .output()
+        .unwrap();
+    assert_same_output(&count, &expected_count);
 }
 
 #[test]

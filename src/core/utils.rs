@@ -101,6 +101,25 @@ pub fn truncate(s: &str, max_len: usize) -> String {
     }
 }
 
+/// Makes text bdo did not write safe to print in a report: control
+/// characters (ESC, BEL, CR, newline, …) are shown escaped, as `\u{1b}`, so a
+/// command from history or a file name cannot drive the terminal or break
+/// the report's layout. Other text, multibyte included, is unchanged.
+pub fn display_safe(text: &str) -> String {
+    if !text.chars().any(char::is_control) {
+        return text.to_string();
+    }
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 /// Strip ANSI escape codes (colors, styles) from a string.
 ///
 /// # Arguments
@@ -501,6 +520,15 @@ pub fn human_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_safe_escapes_control_characters_only() {
+        assert_eq!(display_safe("git status"), "git status");
+        assert_eq!(display_safe("日本語のパス"), "日本語のパス");
+        assert_eq!(display_safe("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
+        assert_eq!(display_safe("x\u{7}\r\ny\tz"), "x\\u{7}\\r\\ny\\tz");
+        assert_eq!(display_safe("\u{9b}31m"), "\\u{9b}31m");
+    }
 
     #[test]
     fn test_sha256_hex_matches_sha256sum() {

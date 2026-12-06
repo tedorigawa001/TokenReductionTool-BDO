@@ -360,8 +360,9 @@ pub fn run(
         }
 
         let files_in_dir = &by_dir[dir];
-        let dir_display = if dir.len() > 50 {
-            format!("...{}", &dir[dir.len() - 47..])
+        let dir_chars = dir.chars().count();
+        let dir_display = if dir_chars > 50 {
+            format!("...{}", dir.chars().skip(dir_chars - 47).collect::<String>())
         } else {
             dir.clone()
         };

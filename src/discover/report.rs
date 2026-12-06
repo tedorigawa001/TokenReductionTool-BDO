@@ -1,5 +1,6 @@
 //! Data types for reporting which commands Bushido can and cannot optimize.
 
+use crate::core::utils::display_safe;
 use crate::hooks::constants::{
     COPILOT_HOOK_FILE, CURSOR_DIR, GITHUB_DIR, HERMES_DIR, HERMES_PLUGINS_SUBDIR,
     HERMES_PLUGIN_MANIFEST_FILE, HERMES_PLUGIN_NAME, HOOKS_SUBDIR, REWRITE_HOOK_FILE,
@@ -160,7 +161,7 @@ pub fn format_text(report: &DiscoverReport, limit: usize, verbose: bool) -> Stri
         for entry in report.supported.iter().take(limit) {
             out.push_str(&format!(
                 "{:<24} {:>5}    {:<18} {:<13} ~{}\n",
-                truncate_str(&entry.command, 23),
+                truncate_str(&display_safe(&entry.command), 23),
                 entry.count,
                 entry.rtk_equivalent,
                 entry.rtk_status.as_str(),
@@ -190,9 +191,9 @@ pub fn format_text(report: &DiscoverReport, limit: usize, verbose: bool) -> Stri
         for entry in report.unsupported.iter().take(limit) {
             out.push_str(&format!(
                 "{:<24} {:>5}    {}\n",
-                truncate_str(&entry.base_command, 23),
+                truncate_str(&display_safe(&entry.base_command), 23),
                 entry.count,
-                truncate_str(&entry.example, 40),
+                truncate_str(&display_safe(&entry.example), 40),
             ));
         }
 
@@ -211,7 +212,12 @@ pub fn format_text(report: &DiscoverReport, limit: usize, verbose: bool) -> Stri
         out.push('\n');
         out.push_str("These commands used BDO_DISABLED=1 unnecessarily:\n");
         if !report.rtk_disabled_examples.is_empty() {
-            out.push_str(&format!("  {}\n", report.rtk_disabled_examples.join(", ")));
+            let examples: Vec<String> = report
+                .rtk_disabled_examples
+                .iter()
+                .map(|e| display_safe(e))
+                .collect();
+            out.push_str(&format!("  {}\n", examples.join(", ")));
         }
         out.push_str("-> Remove BDO_DISABLED=1 to recover token savings\n");
     }
@@ -424,6 +430,25 @@ mod tests {
             output.contains("GitHub Copilot sessions are tracked via `bdo gain`"),
             "Expected Copilot note in output but got:\n{}",
             output
+        );
+    }
+
+    #[test]
+    fn test_format_text_escapes_control_characters_in_commands() {
+        let mut report = make_report(3, 0);
+        report.unsupported.push(UnsupportedEntry {
+            base_command: "\u{1b}[2Jtool".to_string(),
+            count: 1,
+            example: "tool \u{1b}]0;owned\u{7} あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ".to_string(),
+        });
+        report.rtk_disabled_count = 1;
+        report
+            .rtk_disabled_examples
+            .push("BDO_DISABLED=1 ls\u{1b}[0m".to_string());
+        let output = format_text(&report, 10, false);
+        assert!(
+            !output.contains('\u{1b}') && !output.contains('\u{7}'),
+            "{output}"
         );
     }
 }

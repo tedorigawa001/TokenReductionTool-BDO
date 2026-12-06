@@ -110,7 +110,10 @@ pub fn run(_verbose: u8) -> Result<()> {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown");
-        let short_id = if id.len() > 8 { &id[..8] } else { id };
+        let short_id: String = crate::core::utils::display_safe(id)
+            .chars()
+            .take(8)
+            .collect();
 
         // Extract date from mtime
         let date = fs::metadata(path)

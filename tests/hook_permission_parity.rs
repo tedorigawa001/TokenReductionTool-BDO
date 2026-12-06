@@ -457,6 +457,9 @@ fn an_opaque_command_gets_confirmation_without_rewriting() {
     assert_eq!(rewritten(&answer), None, "{answer}");
 }
 
+// The Cursor and Gemini settings live in the home directory, which `dirs`
+// takes from the OS on Windows rather than from HOME or USERPROFILE.
+#[cfg(unix)]
 #[test]
 fn an_opaque_command_gets_a_safe_host_specific_response() {
     let fixture = Fixture::new();

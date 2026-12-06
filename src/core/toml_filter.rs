@@ -191,9 +191,8 @@ impl TomlFilterRegistry {
         // Priority 1: project-local .bdo/filters.toml (trust-gated)
         let project_filter_path = std::path::Path::new(".bdo/filters.toml");
         if project_filter_path.exists() {
-            let (trust_status, trusted_content) =
-                crate::hooks::trust::check_trust_and_read(project_filter_path)
-                    .unwrap_or((crate::hooks::trust::TrustStatus::Untrusted, None));
+            let (trust_status, trusted_content) = crate::hooks::trust::check_trust_and_read()
+                .unwrap_or((crate::hooks::trust::TrustStatus::Untrusted, None));
 
             match trust_status {
                 crate::hooks::trust::TrustStatus::Trusted
@@ -655,9 +654,8 @@ pub fn run_filter_tests(filter_name_opt: Option<&str>) -> VerifyResults {
     // Trust-gated: only verify project-local filters if trusted (SA-2025-Bushido-002)
     let project_path = std::path::Path::new(".bdo/filters.toml");
     if project_path.exists() {
-        let (trust_status, trusted_content) =
-            crate::hooks::trust::check_trust_and_read(project_path)
-                .unwrap_or((crate::hooks::trust::TrustStatus::Untrusted, None));
+        let (trust_status, trusted_content) = crate::hooks::trust::check_trust_and_read()
+            .unwrap_or((crate::hooks::trust::TrustStatus::Untrusted, None));
         match trust_status {
             crate::hooks::trust::TrustStatus::Trusted
             | crate::hooks::trust::TrustStatus::EnvOverride => {

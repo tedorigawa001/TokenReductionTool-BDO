@@ -1193,3 +1193,22 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
 - **テスト**: `redact.rs` の単体テスト 6 件（すべて修正前のコードで失敗することを確認）。マスクしない例
   （`ssh://git@`、`?author=`、`MAX_TOKENS=4096`、`git log -p`、`ssh -p 2222` など）も確認する。
 - **既知**: `PWD=/path` は以前から `pwd=` の代入ルールでマスクされる（今回は変えていない）。
+
+### 2026-12-06 — 出力の偽装と上限なしの読み込み（コード監査 8/8 の前半）
+
+- **問題**:
+  - `bdo rspec` のテキスト出力は、行の途中にある `N examples, M failures` も要約とみなし、最初の 1 つで読むのを
+    やめていた。テストが `0 examples, 0 failures` と表示すれば、本当の失敗と要約が消えた。
+  - `bdo git log` はコミットの区切りに `---END---` を差し込んでいた。コミット本文にこの文字列と偽のヘッダー
+    （任意のハッシュ・件名・作者）を書くと、別のコミットとして表示された。
+  - `bdo dotnet test` は `*.csproj`・`Directory.Build.props`・`global.json` を、`bdo trust` とプロジェクトの
+    フィルタ読み込みは `.bdo/filters.toml` を上限なしで読んでいた。FIFO なら書き手を待ち続けて止まった。
+- **修正**:
+  - rspec の要約は行頭の `N examples, M failures` だけ。要約で読むのをやめず、最後の要約を使う。
+  - git log の区切りは NUL（`%x00`）。コミットメッセージには NUL を書けない。
+  - これらのファイルは `bounded_read::read_text`（通常ファイルのみ、1 MiB まで、FIFO を待たない）で読む。
+- **テスト**: `tests/forged_output_and_bounds.rs`（実 git のコミット本文、FIFO の csproj・global.json・
+  filters.toml）と rspec の単体テスト 2 件。5 件とも修正前のコードで失敗することを確認。
+- **追加修正**: `git log -z` の空の区切りを件数に数えない。RSpec のテキスト要約は標準の終了時刻行に
+  続く候補が 1 件の場合だけ採用する。プロジェクトのフィルタはプレビュー・適用ともリンクを拒否し、
+  プロジェクト内の通常ファイルだけを読む。

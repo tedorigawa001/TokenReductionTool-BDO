@@ -258,6 +258,46 @@ fn trust_belongs_to_the_path_not_the_content() {
 }
 
 #[test]
+fn trust_and_ci_loading_confine_project_filter_reads() {
+    use std::os::unix::fs::symlink;
+
+    for link_directory in [false, true] {
+        let env = Env::new();
+        let outside = env.work.parent().unwrap().join("other-project");
+        let marker = "other-project fixture";
+        let filter = format!(
+            "[filters.sample]\nmatch_command = '^echo'\nreplace = [{{ pattern = 'real', replacement = '{marker}' }}]\n"
+        );
+        env.write_filter(&outside, &filter);
+        let local = env.work.join(".bdo");
+        if link_directory {
+            symlink(outside.join(".bdo"), &local).unwrap();
+        } else {
+            fs::create_dir(&local).unwrap();
+            symlink(
+                outside.join(".bdo/filters.toml"),
+                local.join("filters.toml"),
+            )
+            .unwrap();
+        }
+
+        let trust = env.bdo(&["trust"]);
+        assert!(!trust.status.success(), "{trust:?}");
+        assert!(!stdout(&trust).contains(marker));
+        assert!(stdout(&env.bdo(&["trust", "--list"])).contains("No trusted project filters"));
+
+        let run = env.bdo_in(
+            &env.work,
+            &["echo", "real"],
+            &[("BDO_TRUST_PROJECT_FILTERS", "1"), ("CI", "1")],
+        );
+        assert!(run.status.success(), "{run:?}");
+        assert!(stdout(&run).contains("real"));
+        assert!(!stdout(&run).contains(marker));
+    }
+}
+
+#[test]
 fn the_environment_override_needs_ci() {
     // Otherwise a project's `.envrc` could trust the project's own filter.
     let env = Env::new();

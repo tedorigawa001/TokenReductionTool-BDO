@@ -1,6 +1,7 @@
 //! Filters dotnet CLI output — build, test, and format results.
 
 use crate::binlog;
+use crate::core::bounded_read::Links;
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
 use crate::core::truncate::{CAP_ERRORS, CAP_LIST, CAP_WARNINGS};
@@ -612,9 +613,9 @@ enum MtpProjectKind {
 /// Scans a single MSBuild file (.csproj / .fsproj / .vbproj / Directory.Build.props) for
 /// MTP-related properties and returns which kind it is.
 fn scan_mtp_kind_in_file(path: &Path) -> MtpProjectKind {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return MtpProjectKind::None,
+    // A repository file: a FIFO must not block and a huge file is skipped.
+    let Some(content) = crate::core::bounded_read::read_text(path, Links::Follow) else {
+        return MtpProjectKind::None;
     };
 
     let mut reader = Reader::from_str(&content);
@@ -666,7 +667,7 @@ fn scan_mtp_kind_in_file(path: &Path) -> MtpProjectKind {
 }
 
 fn parse_global_json_mtp_mode(path: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Some(content) = crate::core::bounded_read::read_text(path, Links::Follow) else {
         return false;
     };
     let Ok(json) = serde_json::from_str::<Value>(&content) else {

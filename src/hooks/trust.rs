@@ -13,11 +13,15 @@
 
 #[cfg(test)]
 use super::integrity;
+use crate::core::bounded_read::{read_limited_text, MAX_TEXT_BYTES};
 use crate::core::constants::{BDO_DATA_DIR, TRUSTED_FILTERS_JSON};
 use anyhow::{Context, Result};
+use cap_std::fs::{Dir, Metadata, OpenOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -78,6 +82,7 @@ fn write_store(store: &TrustStore) -> Result<()> {
 // Canonical path helper
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn canonical_key(filter_path: &Path) -> Result<String> {
     // Resolve symlinks and produce an absolute path. No fallback — if we can't
     // canonicalize, we can't safely key the trust entry (fail-closed).
@@ -90,26 +95,61 @@ fn canonical_key(filter_path: &Path) -> Result<String> {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Check if a project-local filter file is trusted.
-///
-/// Priority: env var > hash match > untrusted.
-/// All errors are soft — if anything fails, returns Untrusted (fail-secure).
-#[cfg(test)]
-pub fn check_trust(filter_path: &Path) -> Result<TrustStatus> {
-    check_trust_and_read(filter_path).map(|(status, _)| status)
+const PROJECT_FILTER: &str = ".bdo/filters.toml";
+
+fn project_filter_path() -> Result<PathBuf> {
+    // Resolve the project root, not the repository-controlled filter path.
+    Ok(std::fs::canonicalize(".")?.join(PROJECT_FILTER))
+}
+
+fn read_project_filter() -> Option<String> {
+    let root = Dir::open_ambient_dir(".", cap_std::ambient_authority()).ok()?;
+    if is_link(&root.symlink_metadata(".bdo").ok()?)
+        || is_link(&root.symlink_metadata(PROJECT_FILTER).ok()?)
+    {
+        return None;
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        // Do not wait for a writer if the path names a FIFO.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    // The open itself is rooted, not just the preflight above: a concurrent
+    // replacement of either component cannot redirect the read outside root.
+    let file = root.open_with(PROJECT_FILTER, &options).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    read_limited_text(file)
+}
+
+#[cfg(windows)]
+fn is_link(metadata: &Metadata) -> bool {
+    use cap_std::fs::MetadataExt;
+    metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+}
+
+#[cfg(not(windows))]
+fn is_link(metadata: &Metadata) -> bool {
+    metadata.file_type().is_symlink()
 }
 
 /// The trust status and, when the file may be used, its content: the very
 /// bytes that were hashed. Reading the file again after the check would let
 /// it change in between.
-pub fn check_trust_and_read(filter_path: &Path) -> Result<(TrustStatus, Option<String>)> {
-    let text = |bytes: Vec<u8>| String::from_utf8(bytes).ok();
+pub fn check_trust_and_read() -> Result<(TrustStatus, Option<String>)> {
+    let filter_path = project_filter_path()?;
     if env_override() {
-        let content = std::fs::read(filter_path).ok().and_then(text);
+        let content = read_project_filter();
         return Ok((TrustStatus::EnvOverride, content));
     }
 
-    let key = canonical_key(filter_path)?;
+    let key = filter_path.to_string_lossy();
     let store = match read_store() {
         Ok(s) => s,
         Err(e) => {
@@ -121,18 +161,23 @@ pub fn check_trust_and_read(filter_path: &Path) -> Result<(TrustStatus, Option<S
         }
     };
 
-    let entry = match store.trusted.get(&key) {
+    let entry = match store.trusted.get(key.as_ref()) {
         Some(e) => e,
         None => return Ok((TrustStatus::Untrusted, None)),
     };
 
     // Read the resolved path once; the hash and the content come from it.
-    let bytes = std::fs::read(&key)
-        .with_context(|| format!("Failed to hash: {}", filter_path.display()))?;
-    let actual_hash = crate::core::utils::sha256_hex(&bytes);
+    // A FIFO or an oversized file is refused rather than waited on or held.
+    let content = read_project_filter().with_context(|| {
+        format!(
+            "Failed to hash: {} (expected a local, regular text file of at most 1 MiB without links)",
+            filter_path.display()
+        )
+    })?;
+    let actual_hash = crate::core::utils::sha256_hex(content.as_bytes());
 
     if actual_hash == entry.sha256 {
-        Ok((TrustStatus::Trusted, text(bytes)))
+        Ok((TrustStatus::Trusted, Some(content)))
     } else {
         Ok((
             TrustStatus::ContentChanged {
@@ -164,9 +209,7 @@ fn env_override() -> bool {
 }
 
 /// Store a pre-computed SHA-256 hash as trusted (avoids TOCTOU re-read).
-pub fn trust_filter_with_hash(filter_path: &Path, hash: &str) -> Result<()> {
-    let key = canonical_key(filter_path)?;
-
+fn trust_filter_with_hash(key: String, hash: &str) -> Result<()> {
     let mut store = read_store().unwrap_or_default();
     store.version = 1;
     store.trusted.insert(
@@ -180,10 +223,11 @@ pub fn trust_filter_with_hash(filter_path: &Path, hash: &str) -> Result<()> {
 }
 
 /// Remove trust entry for a filter path.
-pub fn untrust_filter(filter_path: &Path) -> Result<bool> {
-    let key = canonical_key(filter_path)?;
+fn untrust_filter() -> Result<bool> {
+    let path = project_filter_path()?;
+    let key = path.to_string_lossy();
     let mut store = read_store().unwrap_or_default();
-    let removed = store.trusted.remove(&key).is_some();
+    let removed = store.trusted.remove(key.as_ref()).is_some();
     if removed {
         write_store(&store)?;
     }
@@ -222,33 +266,28 @@ pub fn run_trust(list: bool) -> Result<()> {
         return Ok(());
     }
 
-    let filter_path = Path::new(".bdo/filters.toml");
+    let filter_path = project_filter_path()?;
     if !filter_path.exists() {
         anyhow::bail!("No .bdo/filters.toml found in current directory");
     }
 
     // Read ONCE to prevent TOCTOU: display + hash from same buffer
-    let content_bytes = std::fs::read(filter_path).context("Failed to read .bdo/filters.toml")?;
-    let content = String::from_utf8_lossy(&content_bytes);
+    let content = read_project_filter().context(
+        "Failed to read .bdo/filters.toml (expected a local, regular text file of at most 1 MiB without links)",
+    )?;
 
     println!("=== .bdo/filters.toml ===");
     println!("{}", terminal_text(&content, true));
     println!("=========================");
     println!();
 
-    // Risk summary
-    if let Ok(text) = std::str::from_utf8(&content_bytes) {
-        print_risk_summary(text);
-    } else {
-        println!("Risk summary:");
-        println!("  The file is not valid UTF-8, so no filters will apply.");
-    }
+    print_risk_summary(&content);
 
     // Hash the in-memory buffer (not a second file read)
-    let hash = crate::core::utils::sha256_hex(&content_bytes);
+    let hash = crate::core::utils::sha256_hex(content.as_bytes());
 
     // Store trust with pre-computed hash
-    trust_filter_with_hash(filter_path, &hash)?;
+    trust_filter_with_hash(filter_path.to_string_lossy().into_owned(), &hash)?;
     println!();
     println!(
         "Trusted .bdo/filters.toml (sha256:{})",
@@ -261,10 +300,7 @@ pub fn run_trust(list: bool) -> Result<()> {
 
 /// Run `rtk untrust` — revoke trust for project-local filters.
 pub fn run_untrust() -> Result<()> {
-    let filter_path = Path::new(".bdo/filters.toml");
-    // If file doesn't exist, untrust by canonical path lookup won't work.
-    // Try anyway (file may have been deleted after trust), fallback gracefully.
-    let removed = untrust_filter(filter_path).unwrap_or(false);
+    let removed = untrust_filter().unwrap_or(false);
     if removed {
         println!("Trust revoked for .bdo/filters.toml");
         println!("Project-local filters will no longer be applied.");
@@ -486,13 +522,13 @@ mod tests {
         std::env::set_var("BDO_TRUST_PROJECT_FILTERS", "1");
         #[allow(deprecated)]
         std::env::set_var("CI", "true");
-        let status = check_trust(&filter).unwrap();
+        let overridden = env_override();
         #[allow(deprecated)]
         std::env::remove_var("BDO_TRUST_PROJECT_FILTERS");
         #[allow(deprecated)]
         std::env::remove_var("CI");
 
-        assert_eq!(status, TrustStatus::EnvOverride);
+        assert!(overridden);
     }
 
     #[test]

@@ -1070,3 +1070,14 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
 拒否ではなく承認待ちになった。`--deny` はフックから見えないので、Grok からの呼び出し（`GROK_HOOK_EVENT`、または
 `hookEventName` が `pre_tool_use`）では Claude・Cursor のフックとも書き換えない。Grok の対応は指示ファイルだけになる。
 モデルが自分で `bdo …` と書いた場合も Grok の deny ルールは当たらないので、ドキュメントに両方の形で書くよう記した。
+
+### 2026-12-06 — rg の設定ファイルからの `--pre`（コード監査 2/8）
+
+- **問題**: rg は `RIPGREP_CONFIG_PATH` が指すファイルからもオプションを読む。grep はこの変数を読まない。
+  `export RIPGREP_CONFIG_PATH=./rgcfg && grep -rn x .` をフックが `… && bdo grep …` に書き換えると、
+  リポジトリに置いた設定ファイルの `--pre=<program>` を rg が実行した（2026-10-31 の修正は argv だけを見ていた）。
+  自分でこの変数を設定している利用者にも、その設定（`--hidden`、`--max-columns` など）が grep の結果に効いていた。
+- **修正**: rg には必ず `--no-config` を付ける（通常、`--raw` とも `build_rg_args` を通る）。
+  `rg` と打ったコマンドも `bdo grep` に書き換わるので、そこでも利用者の rg 設定は効かなくなる。
+- **テスト**: `tests/grep_exec_flags.rs` に、`--pre=/bin/rm` を書いた設定ファイルで rm が走らないことを追加
+  （修正前のコードで失敗を確認）。

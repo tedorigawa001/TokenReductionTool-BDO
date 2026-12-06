@@ -1102,3 +1102,31 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
 - **テスト**: `tests/grep_exec_flags.rs` に、`--pre=/bin/rm` を書いた設定ファイルで rm が走らないことを追加
   （修正前のコードで失敗を確認）。Windows CI でも実行される `tests/raw_grep.rs` では、
   検索件数を変える設定を置いても、通常・raw の `bdo grep` の結果が変わらないことを確認する。
+
+### 2026-12-06 — 複合コマンドの allow、git のオプション、bdo 経由の実行（コード監査 3/8）
+
+- **問題**: `Bash(*)` の allow があると、どれか 1 つのセグメントが書き換わるだけで、フックは複合コマンド全体を
+  `allow` にしていた。deny の判定は前置きを外して見るが、`time`、`!`、`if … then`、`{ }`、`( )`、`timeout 5`、
+  `nice`、`nohup`、`/usr/bin/git`、`bdo proxy`、`bdo git` は外せず、`git status; time git push --force` の
+  deny が当たらなかった。オプション付きの `env -i`・`sudo -u`・`command -p`・`exec -a`、`eval`、`sh -c`、`xargs`、
+  `find -exec` の中身は見えない。git の `-C.`・`-P`・`--paginate`・`--exec-path=`・`--namespace`・`--config-env`、
+  `-c alias.p=push p` も外せず、`Bash(git:*)` の allow で通った。
+- **修正**:
+  - 判定用の解釈（`registry::route_for_rules`）が上の前置きを外し、パスはプログラム名にする。git のグローバル
+    オプションは 1 語ずつ読む。書き換え用の `strip_git_global_opts` は変えていない。
+  - 権限ルールが設定されていて実行内容を判定できない場合、Claude Code は書き換えずに確認を求める。
+    Cursor の `preToolUse` と Gemini CLI では確認を強制できないため、理由を示してその呼び出しを止める。
+    「判定できない」のは、文字列でコマンドを渡すシェル（`sh -c`、`bash -lc`）、後ろにコマンドが続く
+    `eval`・`xargs`・`sudo` などの実行ラッパー、外せなかったオプション（`env -i`、`sudo -u`）、`find -exec`、
+    知らない git のオプションと alias。スクリプトファイルの実行（`bash build.sh`、`source …`、`. …`）と、
+    後ろに何もない `env`・`time` は含めない（最初はこれも含めていて、`Bash(*)` だけの設定でも `env` や
+    `bash build.sh` に確認を求め、Gemini では止めていた）。
+  - Git のグローバルオプションは、引用符やエスケープを含む値も 1 引数として読み取る。
+  - deny が前置きを外した形にだけ当たるときは、ホストは書かれたままのコマンドで判定するので当てられない。
+    Claude Code と Cursor には、フックから明示的に deny を返す（`permissions::deny_hidden_from_host`）。
+    そのまま当たる形なら、これまでどおりホストに任せる。
+- **テスト**: `tests/hook_permission_parity.rs` に 3 件（上の書き方 32 通りが allow にならない、見えない deny は
+  deny を返す、ふつうの形は今までどおり書き換わる）。2 件は修正前のコードで失敗を確認。差分テスト
+  （`gate_differential.rs`）に `Bash(*)` の場合と `time `・`! ` を足した（修正前のコードでも 3000 回では
+  見つけられなかったので、上のテストが本体）。
+- **未対応**: managed settings、Claude の `--disallowedTools`、Gemini のポリシーは読んでいない（監査の残り）。

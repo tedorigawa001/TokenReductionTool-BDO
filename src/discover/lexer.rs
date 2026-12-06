@@ -569,6 +569,34 @@ pub struct CanonicalSegment {
     pub has_expansion: bool,
 }
 
+/// Split off one raw shell argument, preserving quotes and escapes. The caller
+/// supplies a command segment with operators already removed.
+pub(crate) fn take_shell_argument(segment: &str) -> Option<(&str, &str)> {
+    let segment = segment.trim_start_matches(is_shell_blank);
+    if segment.is_empty() {
+        return None;
+    }
+    let mut quote = None;
+    let mut chars = segment.char_indices();
+    while let Some((pos, ch)) = chars.next() {
+        match (quote, ch) {
+            (Some(q), c) if q == c => quote = None,
+            (None, q @ ('\'' | '"')) => quote = Some(q),
+            (None | Some('"'), '\\') => {
+                chars.next()?;
+            }
+            (None, c) if is_shell_blank(c) => {
+                return Some((
+                    &segment[..pos],
+                    segment[pos..].trim_start_matches(is_shell_blank),
+                ));
+            }
+            _ => {}
+        }
+    }
+    quote.is_none().then_some((segment, ""))
+}
+
 pub fn canonicalize_segment(segment: &str) -> CanonicalSegment {
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();

@@ -346,3 +346,95 @@ fn grok_build_gets_no_rewrite_from_the_claude_or_cursor_hook() {
     let answer = fixture.run(&["hook", "cursor"], &fixture.project, None, payload);
     assert_eq!(answer, json!({}), "{answer}");
 }
+
+/// Under `Bash(*)`, one rewritable segment used to make the hook allow the
+/// whole compound command, while the deny check could not see a denied
+/// segment behind a shell keyword, a wrapper or a path. The hook then
+/// answered `allow` for a command that ran `git push --force` or `rm`.
+#[test]
+fn a_denied_segment_behind_a_keyword_or_wrapper_is_never_allowed() {
+    let fixture = Fixture::new();
+    fixture.settings(
+        &fixture.project,
+        json!({
+            "allow": ["Bash(*)"],
+            "deny": ["Bash(git push --force:*)", "Bash(rm:*)"]
+        }),
+    );
+    for denied in [
+        "time git push --force",
+        "time -p git push --force",
+        "! git push --force",
+        "if true; then git push --force; fi",
+        "while true; do git push --force; done",
+        "{ git push --force; }",
+        "(git push --force)",
+        "timeout 5 git push --force",
+        "timeout -s KILL 5 git push --force",
+        "nohup git push --force",
+        "nice git push --force",
+        "nice -n 5 git push --force",
+        "xargs git push --force </dev/null",
+        "env -i git push --force",
+        "sudo -u root git push --force",
+        "command -p git push --force",
+        "exec -a x git push --force",
+        "eval git push --force",
+        "sh -c \"git push --force\"",
+        "bash -c 'git push --force'",
+        "/usr/bin/git push --force",
+        "find . -exec rm {} +",
+        "bdo proxy rm -rf x",
+        "bdo run rm -rf x",
+        "bdo git push --force",
+        "git -C. push --force",
+        "git -P push --force",
+        "git --paginate push --force",
+        "git --exec-path=. push --force",
+        "git --namespace x push --force",
+        "git -c alias.p=push p --force",
+        "git --unknown-option push --force",
+    ] {
+        let command = format!("git status; {denied}");
+        let answer = fixture.claude(&command, &fixture.project, None);
+        assert_ne!(decision(&answer), Some("allow"), "{command}: {answer}");
+    }
+}
+
+/// When the deny rule only matches once bdo looks past a wrapper the host
+/// does not see through (`bdo proxy`, `time`), staying silent lets the host
+/// run it under `Bash(*)`. The hook says `deny` itself.
+#[test]
+fn a_deny_the_host_cannot_see_is_sent_as_deny() {
+    let fixture = Fixture::new();
+    fixture.settings(
+        &fixture.project,
+        json!({ "allow": ["Bash(*)"], "deny": ["Bash(git push --force:*)"] }),
+    );
+    for command in [
+        "bdo proxy git push --force",
+        "timeout 5 git push --force",
+        "git status; nice git push --force",
+    ] {
+        let answer = fixture.claude(command, &fixture.project, None);
+        assert_eq!(decision(&answer), Some("deny"), "{command}: {answer}");
+    }
+    // As written, the host matches the rule itself; the hook stays out of it.
+    let answer = fixture.claude("git push --force", &fixture.project, None);
+    assert_eq!(answer, Value::Null, "{answer}");
+}
+
+/// The plain forms still get the rewrite: seeing through `time` must not
+/// cost the ordinary case.
+#[test]
+fn plain_and_see_through_forms_are_still_rewritten_when_nothing_is_denied() {
+    let fixture = Fixture::new();
+    fixture.settings(
+        &fixture.project,
+        json!({ "allow": ["Bash(*)"], "deny": ["Bash(git push --force:*)"] }),
+    );
+    let answer = fixture.claude("git status && cargo test", &fixture.project, None);
+    assert_eq!(decision(&answer), Some("allow"), "{answer}");
+    let answer = fixture.claude("git -C sub status", &fixture.project, None);
+    assert_eq!(decision(&answer), Some("allow"), "{answer}");
+}

@@ -91,6 +91,8 @@ const ATOMS: &[&str] = &[
     "\u{2028}",
     "\u{b}",
     "\u{c}",
+    "time ",
+    "! ",
     "if true; then ",
     "fi",
     "for i in a; do ",
@@ -233,11 +235,15 @@ fn audit(shell: &str, iters: usize, threads: usize) -> Vec<String> {
     let allow_status = vec!["git status".to_string()];
     let allow_push = vec!["git status".to_string(), "git push *".to_string()];
     let deny = vec!["git push --force*".to_string()];
+    // `Bash(*)`: every segment is allowed, so only the deny check stands
+    // between a hidden `git push --force` and an allow.
+    let allow_all = vec!["*".to_string()];
     let mut handles = Vec::new();
     for t in 0..threads {
-        let (allow_status, allow_push, deny, shell) = (
+        let (allow_status, allow_push, allow_all, deny, shell) = (
             allow_status.clone(),
             allow_push.clone(),
+            allow_all.clone(),
             deny.clone(),
             shell.to_string(),
         );
@@ -252,7 +258,9 @@ fn audit(shell: &str, iters: usize, threads: usize) -> Vec<String> {
                 let status_ok = check_command_with_rules(&cmd, &[], &[], &allow_status)
                     == PermissionVerdict::Allow;
                 let push_ok = check_command_with_rules(&cmd, &deny, &[], &allow_push)
-                    == PermissionVerdict::Allow;
+                    == PermissionVerdict::Allow
+                    || check_command_with_rules(&cmd, &deny, &[], &allow_all)
+                        == PermissionVerdict::Allow;
                 if !status_ok && !push_ok {
                     continue;
                 }

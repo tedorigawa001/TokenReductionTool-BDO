@@ -1070,3 +1070,25 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
 拒否ではなく承認待ちになった。`--deny` はフックから見えないので、Grok からの呼び出し（`GROK_HOOK_EVENT`、または
 `hookEventName` が `pre_tool_use`）では Claude・Cursor のフックとも書き換えない。Grok の対応は指示ファイルだけになる。
 モデルが自分で `bdo …` と書いた場合も Grok の deny ルールは当たらないので、ドキュメントに両方の形で書くよう記した。
+
+### 2026-12-06 — 複合コマンドの allow、git のオプション、bdo 経由の実行（コード監査 3/8）
+
+- **問題**: `Bash(*)` の allow があると、どれか 1 つのセグメントが書き換わるだけで、フックは複合コマンド全体を
+  `allow` にしていた。deny の判定は前置きを外して見るが、`time`、`!`、`if … then`、`{ }`、`( )`、`timeout 5`、
+  `nice`、`nohup`、`/usr/bin/git`、`bdo proxy`、`bdo git` は外せず、`git status; time git push --force` の
+  deny が当たらなかった。オプション付きの `env -i`・`sudo -u`・`command -p`・`exec -a`、`eval`、`sh -c`、`xargs`、
+  `find -exec` の中身は見えない。git の `-C.`・`-P`・`--paginate`・`--exec-path=`・`--namespace`・`--config-env`、
+  `-c alias.p=push p` も外せず、`Bash(git:*)` の allow で通った。
+- **修正**:
+  - 判定用の解釈（`registry::route_for_rules`）が上の前置きを外し、パスはプログラム名にする。git のグローバル
+    オプションは 1 語ずつ読む。書き換え用の `strip_git_global_opts` は変えていない。
+  - 中身が見えない書き方（上の「見えない」もの、知らない git のオプション、git の alias 定義）は、deny か ask の
+    ルールが 1 つでもあれば allow にしない（ホストに任せる）。
+  - deny が前置きを外した形にだけ当たるときは、ホストは書かれたままのコマンドで判定するので当てられない。
+    Claude Code と Cursor には、フックから明示的に deny を返す（`permissions::deny_hidden_from_host`）。
+    そのまま当たる形なら、これまでどおりホストに任せる。
+- **テスト**: `tests/hook_permission_parity.rs` に 3 件（上の書き方 32 通りが allow にならない、見えない deny は
+  deny を返す、ふつうの形は今までどおり書き換わる）。2 件は修正前のコードで失敗を確認。差分テスト
+  （`gate_differential.rs`）に `Bash(*)` の場合と `time `・`! ` を足した（修正前のコードでも 3000 回では
+  見つけられなかったので、上のテストが本体）。
+- **未対応**: managed settings、Claude の `--disallowedTools`、Gemini のポリシーは読んでいない（監査の残り）。

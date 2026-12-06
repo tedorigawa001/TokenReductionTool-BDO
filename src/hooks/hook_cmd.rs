@@ -273,7 +273,7 @@ fn process_claude_payload(v: &Value, decide: impl FnOnce(&str) -> HookDecision) 
     let (rewritten, decision) = match decide(cmd) {
         HookDecision::Deny => {
             return PayloadAction::Skip {
-                reason: "skip:deny_rule",
+                reason: DENY_SKIP,
                 cmd: cmd.to_string(),
             }
         }
@@ -360,11 +360,31 @@ pub fn run_claude() -> Result<()> {
         }
         PayloadAction::Skip { reason, cmd } => {
             audit_log(reason, &cmd, "");
+            if reason == DENY_SKIP
+                && permissions::deny_hidden_from_host(&cmd, permissions::Host::Claude)
+            {
+                let _ = writeln!(io::stdout(), "{}", claude_deny_output());
+            }
         }
         PayloadAction::Ignore => {}
     }
 
     Ok(())
+}
+
+const DENY_SKIP: &str = "skip:deny_rule";
+
+/// An explicit deny, for a deny rule that matches only past a wrapper the
+/// host does not look through (see [`permissions::deny_hidden_from_host`]).
+fn claude_deny_output() -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": PRE_TOOL_USE_KEY,
+            "permissionDecision": "deny",
+            "permissionDecisionReason":
+                "Blocked by a Bushido permission rule: a deny rule matches the command this runs"
+        }
+    })
 }
 
 #[cfg(test)]
@@ -425,12 +445,17 @@ pub fn run_cursor() -> Result<()> {
             audit_log("rewrite", &cmd, &rewritten);
             cursor_allow(&rewritten)
         }
-        other => {
-            if matches!(other, HookDecision::Deny) {
-                audit_log("deny", &cmd, "");
+        HookDecision::Deny => {
+            audit_log("deny", &cmd, "");
+            // Cursor matches its rules against the command as written; a rule
+            // that matches only past a wrapper needs an explicit deny.
+            if permissions::deny_hidden_from_host(&cmd, permissions::Host::Cursor) {
+                json!({ "continue": true, "permission": "deny" }).to_string()
+            } else {
+                "{}".to_string()
             }
-            "{}".to_string()
         }
+        _ => "{}".to_string(),
     };
     let _ = writeln!(io::stdout(), "{output}");
     Ok(())

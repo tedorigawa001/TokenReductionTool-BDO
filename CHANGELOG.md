@@ -5,6 +5,40 @@ All notable changes to Bushido (bdo) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.7] (2026-12-06)
+
+### Security
+
+These fixes come from a code audit of bdo itself.
+
+- **A leading `--` reaches the wrapped tool.** clap dropped a `--` placed before a
+  subcommand's trailing arguments, so the next word was read as an option. For example,
+  `bdo git log -- --output=FILE` wrote the file, `bdo git add -- -A` staged everything, and
+  `bdo git push -- --force origin main` force-pushed. A deny rule on the command as written
+  did not match. The `--` is now kept for every wrapped tool. `bdo git stash -- <pathspec>`
+  runs `git stash push -- <pathspec>`. In `proxy`, `run`, `err`, `test`, `summary` and
+  `hook check`, `--` is still bdo's own separator.
+- **A ripgrep config file can no longer add options.** `bdo grep` runs rg with
+  `--no-config`, so `RIPGREP_CONFIG_PATH` cannot bring in `--pre` or change the search. The
+  hook leaves a typed `rg` as written when `RIPGREP_CONFIG_PATH` is set.
+- **The hook no longer allows a compound command that hides a denied part.** Deny and ask
+  rules now see past `!`, `if`/`while` and similar keywords, `( )` and `{ }`, `time`,
+  `nohup`, `nice`, `timeout`, a path to the program, `bdo proxy` or `bdo <cmd>`, and git's
+  global options. A command whose real program cannot be read is not allowed automatically
+  while any rule exists. That covers `sh -c`, `eval`, `xargs`, `find -exec`, a wrapper with
+  options and a git alias. Claude Code asks the user; Cursor and Gemini CLI block it with a
+  reason. A deny that matches only past a wrapper is sent to Claude Code and Cursor as an
+  explicit deny, since they match rules against the command as written.
+
+### Fixed
+
+- **A byte that is not UTF-8 no longer stops bdo reading a tool's output.** Output after
+  the first such line was lost, and a tool that kept writing was killed by SIGPIPE, so a
+  passing run was reported as exit 141. Such lines are now converted and read to the end.
+- **Output filtered by a TOML filter is no longer held in memory without limit.** Past
+  10 MiB, the output is passed through unfiltered, all of it, with a note on stderr and
+  the tool's exit code.
+
 ## [0.51.6] (2026-12-02)
 
 ### Security

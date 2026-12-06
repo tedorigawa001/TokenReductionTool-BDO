@@ -1078,6 +1078,7 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   リポジトリに置いた設定ファイルの `--pre=<program>` を rg が実行した（2026-10-31 の修正は argv だけを見ていた）。
   自分でこの変数を設定している利用者にも、その設定（`--hidden`、`--max-columns` など）が grep の結果に効いていた。
 - **修正**: rg には必ず `--no-config` を付ける（通常、`--raw` とも `build_rg_args` を通る）。
-  `rg` と打ったコマンドも `bdo grep` に書き換わるので、そこでも利用者の rg 設定は効かなくなる。
+  フックが `RIPGREP_CONFIG_PATH` を検出した場合、利用者の設定を維持するため `rg` は書き換えない。
 - **テスト**: `tests/grep_exec_flags.rs` に、`--pre=/bin/rm` を書いた設定ファイルで rm が走らないことを追加
-  （修正前のコードで失敗を確認）。
+  （修正前のコードで失敗を確認）。Windows CI でも実行される `tests/raw_grep.rs` では、
+  検索件数を変える設定を置いても、通常・raw の `bdo grep` の結果が変わらないことを確認する。

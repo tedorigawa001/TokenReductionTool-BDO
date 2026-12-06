@@ -138,8 +138,9 @@ fn run_diff(
     // Check if user wants compact diff (default Bushido behavior)
     let wants_compact = !args.iter().any(|arg| arg == "--no-compact");
 
-    if wants_stat || !wants_compact {
-        // User wants stat or explicitly no compacting - pass through directly
+    if wants_stat || !wants_compact || git_output_mode(args) {
+        // User wants stat, a mode bdo does not reshape, or explicitly no
+        // compacting - pass through directly
         let mut cmd = git_cmd(global_args);
         cmd.arg("diff");
         for arg in args {
@@ -150,13 +151,7 @@ fn run_diff(
         }
 
         let result = exec_capture(&mut cmd).context("Failed to run git diff")?;
-
-        if !result.success() {
-            eprintln!("{}", result.stderr);
-            return Ok(result.exit_code);
-        }
-
-        println!("{}", result.stdout.trim());
+        print_passthrough(&result, false);
 
         timer.track(
             &format!("git diff {}", args.join(" ")),
@@ -165,7 +160,7 @@ fn run_diff(
             &result.stdout,
         );
 
-        return Ok(0);
+        return Ok(result.exit_code);
     }
 
     // Default Bushido behavior: stat first, then compacted diff
@@ -179,9 +174,7 @@ fn run_diff(
     let result = exec_capture(&mut cmd).context("Failed to run git diff")?;
 
     if !result.success() {
-        if !result.stderr.trim().is_empty() {
-            eprint!("{}", result.stderr);
-        }
+        print_passthrough(&result, false);
         timer.track(
             &format!("git diff {}", args.join(" ")),
             &format!("bdo git diff {}", args.join(" ")),
@@ -206,6 +199,12 @@ fn run_diff(
     }
 
     let diff_result = exec_capture(&mut diff_cmd).context("Failed to run git diff")?;
+    if !diff_result.success() {
+        // The stat run succeeded but the diff did not (an external diff
+        // tool failed, for example): report git's error and exit code.
+        eprint!("{}", diff_result.stderr);
+        return Ok(diff_result.exit_code);
+    }
 
     let mut final_output = result.stdout.clone();
     if !diff_result.stdout.is_empty() {
@@ -247,22 +246,14 @@ fn run_show(
     // pass through directly to avoid duplicated output from compact-show steps.
     let wants_blob_show = args.iter().any(|arg| is_blob_show_arg(arg));
 
-    if wants_stat_only || wants_format || wants_blob_show {
+    if wants_stat_only || wants_format || wants_blob_show || git_output_mode(args) {
         let mut cmd = git_cmd(global_args);
         cmd.arg("show");
         for arg in args {
             cmd.arg(arg);
         }
         let result = exec_capture(&mut cmd).context("Failed to run git show")?;
-        if !result.success() {
-            eprintln!("{}", result.stderr);
-            return Ok(result.exit_code);
-        }
-        if wants_blob_show {
-            print!("{}", result.stdout);
-        } else {
-            println!("{}", result.stdout.trim());
-        }
+        print_passthrough(&result, wants_blob_show);
 
         timer.track(
             &format!("git show {}", args.join(" ")),
@@ -271,7 +262,7 @@ fn run_show(
             &result.stdout,
         );
 
-        return Ok(0);
+        return Ok(result.exit_code);
     }
 
     // Get raw output for tracking
@@ -326,6 +317,10 @@ fn run_show(
         diff_cmd.arg(arg);
     }
     let diff_result = exec_capture(&mut diff_cmd).context("Failed to run git show (diff)")?;
+    if !diff_result.success() {
+        eprint!("{}", diff_result.stderr);
+        return Ok(diff_result.exit_code);
+    }
     let diff_text = diff_result.stdout.as_str();
 
     let stat = |formats: &[&str]| {
@@ -415,6 +410,41 @@ fn run_show(
     );
 
     Ok(0)
+}
+
+/// Options that make `git diff` or `git show` print something other than a
+/// patch, report through the exit code, or write to a file. bdo's extra runs
+/// (`--stat`, `--no-patch`) clash with them or repeat their effect: `--check`
+/// and `--name-only` are refused next to `--no-patch`, and `--output=FILE`
+/// would be written once per run. These go through as a single git run.
+fn git_output_mode(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--check"
+                    | "--name-only"
+                    | "--name-status"
+                    | "--raw"
+                    | "--exit-code"
+                    | "--quiet"
+                    | "--output"
+            ) || arg.starts_with("--output=")
+        })
+}
+
+/// Prints a passthrough run as git gave it: stdout even when git failed
+/// (`--check` and `--exit-code` report there), then stderr.
+fn print_passthrough(result: &CaptureResult, exact: bool) {
+    if exact {
+        print!("{}", result.stdout);
+    } else if !result.stdout.trim().is_empty() {
+        println!("{}", result.stdout.trim_end());
+    }
+    if !result.stderr.trim().is_empty() {
+        eprint!("{}", result.stderr);
+    }
 }
 
 fn full_show_command(

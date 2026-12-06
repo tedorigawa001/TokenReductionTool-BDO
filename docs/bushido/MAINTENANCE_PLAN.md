@@ -1147,3 +1147,17 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
 - **テスト**: `tests/invalid_utf8_output.rs`（偽の pytest・go・make）。4 件とも修正前のコードで失敗することを
   確認。`stream.rs` に `lossy_lines`（不正 UTF-8、CRLF、空行、改行なしの末尾、長い行）と
   `capture_or_forward`（上限内、上限超え、出力先が閉じた場合）の単体テスト。
+
+### 2026-12-06 — `git diff`・`git show` が git の報告を隠す（コード監査 5/8）
+
+- **問題**: どちらも git を複数回実行する（stat の実行と diff の実行）。
+  - diff の実行の失敗（外部 diff ツールの失敗など）を見ずに exit 0 を返していた。
+  - 失敗時は stderr しか出さなかった。`git diff --check` の空白エラーや `--exit-code` の差分は stdout に
+    出るので消えていた（何も表示せず exit 1 や 2）。
+  - `git show` は `--no-patch` を足した実行もするので、`--check`・`--name-only`・`--name-status` は git に
+    拒否され（fatal、exit 128）、何も表示できなかった。
+  - `git show --output=FILE` は実行のたびにファイルを書くので、最後の補助実行の stat が残っていた。
+- **修正**: `--check`・`--name-only`・`--name-status`・`--raw`・`--exit-code`・`--quiet`・`--output` は
+  1 回の git 実行でそのまま通す（`git_output_mode`）。素通しの経路は、失敗時も stdout を出し、git の終了コードを
+  返す。diff の実行が失敗したら、git の stderr と終了コードを返す。
+- **テスト**: `tests/git_show_diff_evidence.rs`（実 git）。7 件とも修正前のコードで失敗することを確認。

@@ -15,6 +15,8 @@ pub enum PermissionVerdict {
     Deny,
     /// An ask rule matched — rewrite the command but let Claude Code prompt the user.
     Ask,
+    /// The command cannot be evaluated against configured rules; ask about the original input.
+    Confirm,
     /// No rule matched — default to ask (matches Claude Code's least-privilege default).
     Default,
 }
@@ -141,10 +143,11 @@ pub(crate) fn check_command_with_rules_matching(
         .map(|s| route_for_rules(s, transparent_prefixes))
         .collect();
     let routed: Vec<String> = routes.iter().map(|r| r.text.clone()).collect();
-    // A segment that hides what it runs (`eval …`, `sudo -u root …`,
-    // `git -c alias.p=push p`) could be one a deny or ask rule is about.
+    // An opaque segment cannot be authorized against configured rules. With
+    // no rules to apply, leave the original decision to the host as usual.
     let hides_a_command =
-        (!deny_rules.is_empty() || !ask_rules.is_empty()) && routes.iter().any(|r| r.opaque);
+        (!deny_rules.is_empty() || !ask_rules.is_empty() || !allow_rules.is_empty())
+            && routes.iter().any(|r| r.opaque);
     let inner: Vec<CanonicalSegment> = routed.iter().map(|s| canonicalize_segment(s)).collect();
     let restricted_by = |i: usize, rules: &[String]| {
         rules.iter().any(|pattern| {
@@ -160,6 +163,9 @@ pub(crate) fn check_command_with_rules_matching(
         if restricted_by(i, deny_rules) {
             return PermissionVerdict::Deny;
         }
+    }
+    if hides_a_command {
+        return PermissionVerdict::Confirm;
     }
 
     // Can't decompose substitution / file-target redirects — never auto-allow.
@@ -216,7 +222,7 @@ pub(crate) fn check_command_with_rules_matching(
     // Allow requires (1) at least one segment seen, (2) all segments matched, (3) non-empty rules.
     if any_ask {
         PermissionVerdict::Ask
-    } else if saw_segment && all_segments_allowed && !allow_rules.is_empty() && !hides_a_command {
+    } else if saw_segment && all_segments_allowed && !allow_rules.is_empty() {
         PermissionVerdict::Allow
     } else {
         PermissionVerdict::Default

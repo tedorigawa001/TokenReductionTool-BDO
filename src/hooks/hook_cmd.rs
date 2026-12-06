@@ -57,6 +57,7 @@ enum HookDecision {
     /// An ask rule matched. The host must still ask, so the decision is sent
     /// explicitly; otherwise it would match its rules against `bdo …`.
     AskRuleRewrite(String),
+    Confirm,
     Defer,
     Deny,
 }
@@ -72,6 +73,7 @@ fn decide_rewrite(
 ) -> HookDecision {
     let build_decision = match verdict {
         PermissionVerdict::Deny => return HookDecision::Deny,
+        PermissionVerdict::Confirm => return HookDecision::Confirm,
         // Without a matching rule, the host must evaluate the original input.
         PermissionVerdict::Default => return HookDecision::Defer,
         PermissionVerdict::Allow => HookDecision::AllowRewrite,
@@ -146,9 +148,13 @@ pub fn run_gemini() -> Result<()> {
                 r#"{{"decision":"deny","reason":"Blocked by Bushido permission rule"}}"#
             );
         }
-        // Gemini's BeforeTool only documents `deny`/`block` (absent = allow); it
-        // has no `allow`/`ask_user` value. So for a rewrite we omit `decision`
-        // and merge the new command via `hookSpecificOutput.tool_input`.
+        // Gemini has no explicit confirmation result, so stop the call
+        // and explain that it needs review rather than silently passing it.
+        HookDecision::Confirm => {
+            audit_log("confirm:blocked", cmd, "");
+            let _ = writeln!(io::stdout(), "{}", gemini_confirmation_block());
+        }
+        // Rewrite with no decision and merge the command via tool_input.
         HookDecision::AllowRewrite(ref rewritten) => {
             audit_log("rewrite", cmd, rewritten);
             print_gemini_rewrite(rewritten);
@@ -171,6 +177,13 @@ fn print_gemini_allow() {
 /// (no `decision` — absent means allow).
 fn print_gemini_rewrite(rewritten: &str) {
     let _ = writeln!(io::stdout(), "{}", gemini_rewrite_json(rewritten));
+}
+
+const CONFIRM_REASON: &str =
+    "Bushido could not check this command against permission rules; review it before running";
+
+fn gemini_confirmation_block() -> String {
+    json!({ "decision": "deny", "reason": CONFIRM_REASON }).to_string()
 }
 
 fn gemini_rewrite_json(rewritten: &str) -> String {
@@ -257,6 +270,9 @@ enum PayloadAction {
         reason: &'static str,
         cmd: String,
     },
+    Confirm {
+        cmd: String,
+    },
     Ignore,
 }
 
@@ -280,6 +296,11 @@ fn process_claude_payload(v: &Value, decide: impl FnOnce(&str) -> HookDecision) 
         HookDecision::Defer => {
             return PayloadAction::Skip {
                 reason: "skip:defer",
+                cmd: cmd.to_string(),
+            }
+        }
+        HookDecision::Confirm => {
+            return PayloadAction::Confirm {
                 cmd: cmd.to_string(),
             }
         }
@@ -366,6 +387,17 @@ pub fn run_claude() -> Result<()> {
                 let _ = writeln!(io::stdout(), "{}", claude_deny_output());
             }
         }
+        PayloadAction::Confirm { cmd } => {
+            audit_log("confirm", &cmd, "");
+            let output = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": PRE_TOOL_USE_KEY,
+                    "permissionDecision": "ask",
+                    "permissionDecisionReason": CONFIRM_REASON
+                }
+            });
+            let _ = writeln!(io::stdout(), "{output}");
+        }
         PayloadAction::Ignore => {}
     }
 
@@ -441,6 +473,13 @@ pub fn run_cursor() -> Result<()> {
     };
 
     let output = match decide_hook_action(&cmd, permissions::Host::Cursor) {
+        HookDecision::Confirm => {
+            // The installed Cursor hook is preToolUse. Do not rely on ask
+            // being enforced for this event; block and explain what to review.
+            audit_log("confirm:blocked", &cmd, "");
+            json!({ "continue": true, "permission": "deny", "user_message": CONFIRM_REASON })
+                .to_string()
+        }
         HookDecision::AllowRewrite(rewritten) => {
             audit_log("rewrite", &cmd, &rewritten);
             cursor_allow(&rewritten)
@@ -1123,6 +1162,7 @@ mod tests {
             }
             // Gemini has no allow/ask value: rewrite via tool_input (no decision).
             HookDecision::AllowRewrite(r) => gemini_rewrite_json(&r),
+            HookDecision::Confirm => gemini_confirmation_block(),
             HookDecision::AskRuleRewrite(_) | HookDecision::Defer => "{}".to_string(),
         }
     }

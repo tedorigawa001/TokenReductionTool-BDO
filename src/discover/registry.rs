@@ -3,7 +3,9 @@
 use lazy_static::lazy_static;
 use regex::{Regex, RegexSet};
 
-use super::lexer::{split_on_operators, tokenize, TokenKind};
+use super::lexer::{
+    canonicalize_segment, split_on_operators, take_shell_argument, tokenize, TokenKind,
+};
 use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES};
 
 /// Result of classifying a command.
@@ -225,18 +227,24 @@ const GIT_FLAGS: &[&str] = &[
 /// option bdo does not know, or a config value that defines an alias
 /// (`-c alias.p=push`, `--config-env=alias.p=ENV`).
 fn route_git(cmd: &str) -> (String, bool) {
-    let Some(mut rest) = cmd.strip_prefix("git ").map(str::trim_start) else {
+    let Some((program, mut rest)) = take_shell_argument(cmd) else {
         return (cmd.to_string(), false);
     };
-    let defines_alias = |value: &str| {
-        value
-            .trim_matches(['"', '\''])
-            .to_ascii_lowercase()
-            .starts_with("alias.")
-    };
+    if canonicalize_segment(program).text != "git" {
+        return (cmd.to_string(), false);
+    }
     let mut opaque = false;
-    loop {
-        let (word, after) = first_word(rest);
+    while !rest.is_empty() {
+        let Some((raw_word, after)) = take_shell_argument(rest) else {
+            opaque = true;
+            break;
+        };
+        let word = canonicalize_segment(raw_word);
+        if word.has_expansion {
+            opaque = true;
+            break;
+        }
+        let word = word.text.as_str();
         if !word.starts_with('-') {
             break;
         }
@@ -256,11 +264,19 @@ fn route_git(cmd: &str) -> (String, bool) {
             opaque = true;
             break;
         }
-        let (value, after) = match attached {
-            Some(value) => (value, after),
-            None => first_word(after),
+        let (value, after) = if let Some(value) = attached {
+            (value.to_owned(), after)
+        } else {
+            let Some((value, after)) = take_shell_argument(after) else {
+                opaque = true;
+                break;
+            };
+            let value = canonicalize_segment(value);
+            opaque |= value.has_expansion;
+            (value.text, after)
         };
-        if matches!(name, "-c" | "--config-env") && defines_alias(value) {
+        if matches!(name, "-c" | "--config-env") && value.to_ascii_lowercase().starts_with("alias.")
+        {
             opaque = true;
         }
         rest = after;
@@ -1216,6 +1232,18 @@ mod tests {
     use super::super::report::RtkStatus;
     use super::*;
 
+    #[test]
+    fn test_route_git_consumes_quoted_option_values_as_single_arguments() {
+        for cmd in [
+            r#"git -C "work tree" status"#,
+            r#"git -C'work tree' status"#,
+            r#"git --git-dir="work tree/.git" status"#,
+            r#"git -c user.name="Example User" status"#,
+            r#"git -C work\ tree status"#,
+        ] {
+            assert_eq!(route_git(cmd), ("git status".into(), false), "{cmd}");
+        }
+    }
     fn rewrite_command_no_prefixes(cmd: &str, excluded: &[String]) -> Option<String> {
         super::rewrite_command(cmd, excluded, &[])
     }

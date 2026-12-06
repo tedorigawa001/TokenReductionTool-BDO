@@ -438,3 +438,69 @@ fn plain_and_see_through_forms_are_still_rewritten_when_nothing_is_denied() {
     let answer = fixture.claude("git -C sub status", &fixture.project, None);
     assert_eq!(decision(&answer), Some("allow"), "{answer}");
 }
+
+#[test]
+fn an_opaque_command_gets_confirmation_without_rewriting() {
+    let fixture = Fixture::new();
+    fixture.settings(
+        &fixture.project,
+        json!({ "allow": ["Bash(*)"], "deny": ["Bash(git tag:*)"] }),
+    );
+    let command = "env -i git status";
+    let answer = fixture.claude(command, &fixture.project, None);
+    assert_eq!(decision(&answer), Some("ask"), "{answer}");
+    assert_eq!(rewritten(&answer), None, "{answer}");
+
+    fixture.settings(&fixture.project, json!({ "allow": ["Bash(*)"] }));
+    let answer = fixture.claude(command, &fixture.project, None);
+    assert_eq!(decision(&answer), Some("ask"), "{answer}");
+    assert_eq!(rewritten(&answer), None, "{answer}");
+}
+
+#[test]
+fn an_opaque_command_gets_a_safe_host_specific_response() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.home.join(".cursor")).unwrap();
+    fs::write(
+        fixture.home.join(".cursor/cli-config.json"),
+        json!({ "permissions": { "allow": ["Shell(*)"] } }).to_string(),
+    )
+    .unwrap();
+    fs::create_dir(fixture.home.join(".gemini")).unwrap();
+    fs::write(
+        fixture.home.join(".gemini/settings.json"),
+        json!({ "tools": { "confirmationRequired": ["run_shell_command(git tag)"] } }).to_string(),
+    )
+    .unwrap();
+
+    let command = "env -i git status";
+    for (host, tool, field, expected) in [
+        ("cursor", "Shell", "permission", "deny"),
+        ("gemini", "run_shell_command", "decision", "deny"),
+    ] {
+        let answer = fixture.run(
+            &["hook", host],
+            &fixture.project,
+            None,
+            json!({ "tool_name": tool, "tool_input": { "command": command } }),
+        );
+        assert_eq!(answer[field], expected, "{host}: {answer}");
+        assert!(answer.get("updated_input").is_none(), "{host}: {answer}");
+        assert!(
+            answer.get("hookSpecificOutput").is_none(),
+            "{host}: {answer}"
+        );
+    }
+}
+
+#[test]
+fn a_git_option_value_with_spaces_keeps_the_original_permission_boundary() {
+    let fixture = Fixture::new();
+    fixture.settings(
+        &fixture.project,
+        json!({ "allow": ["Bash(*)"], "deny": ["Bash(git status:*)"] }),
+    );
+    let answer = fixture.claude(r#"git -C "work tree" status"#, &fixture.project, None);
+    assert_eq!(decision(&answer), Some("deny"), "{answer}");
+    assert_eq!(rewritten(&answer), None, "{answer}");
+}

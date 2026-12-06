@@ -1082,8 +1082,9 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
 - **修正**:
   - 判定用の解釈（`registry::route_for_rules`）が上の前置きを外し、パスはプログラム名にする。git のグローバル
     オプションは 1 語ずつ読む。書き換え用の `strip_git_global_opts` は変えていない。
-  - 中身が見えない書き方（上の「見えない」もの、知らない git のオプション、git の alias 定義）は、deny か ask の
-    ルールが 1 つでもあれば allow にしない（ホストに任せる）。
+  - 権限ルールが設定されていて実行内容を判定できない場合、Claude Code は書き換えずに確認を求める。
+    Cursor の `preToolUse` と Gemini CLI では確認を強制できないため、理由を示してその呼び出しを止める。
+  - Git のグローバルオプションは、引用符やエスケープを含む値も 1 引数として読み取る。
   - deny が前置きを外した形にだけ当たるときは、ホストは書かれたままのコマンドで判定するので当てられない。
     Claude Code と Cursor には、フックから明示的に deny を返す（`permissions::deny_hidden_from_host`）。
     そのまま当たる形なら、これまでどおりホストに任せる。

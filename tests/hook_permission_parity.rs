@@ -504,3 +504,48 @@ fn a_git_option_value_with_spaces_keeps_the_original_permission_boundary() {
     assert_eq!(decision(&answer), Some("deny"), "{answer}");
     assert_eq!(rewritten(&answer), None, "{answer}");
 }
+
+/// Running a script file or a wrapper with nothing after it hides no command:
+/// `bash build.sh` is `./build.sh`, and a bare `env` prints the environment.
+/// Only a command given as a string (`sh -c`, `eval`) or behind options bdo
+/// does not take apart counts as opaque, so ordinary commands are neither
+/// asked about nor blocked.
+#[test]
+fn scripts_and_bare_wrappers_are_not_opaque() {
+    let fixture = Fixture::new();
+    fixture.settings(&fixture.project, json!({ "allow": ["Bash(*)"] }));
+    fs::create_dir(fixture.home.join(".gemini")).unwrap();
+    fs::write(
+        fixture.home.join(".gemini/settings.json"),
+        json!({ "tools": { "confirmationRequired": ["run_shell_command(git tag)"] } }).to_string(),
+    )
+    .unwrap();
+    for command in [
+        "env",
+        "time",
+        "bash build.sh",
+        "sh ./configure",
+        "zsh -l script.zsh",
+        "source .venv/bin/activate && pytest",
+        ". ./env.sh && git status",
+    ] {
+        let answer = fixture.claude(command, &fixture.project, None);
+        assert_ne!(decision(&answer), Some("ask"), "claude {command}: {answer}");
+        let answer = fixture.run(
+            &["hook", "gemini"],
+            &fixture.project,
+            None,
+            json!({ "tool_name": "run_shell_command", "tool_input": { "command": command } }),
+        );
+        assert_ne!(answer["decision"], "deny", "gemini {command}: {answer}");
+    }
+    for command in [
+        "bash -c 'git push --force'",
+        "sh -lc 'git push'",
+        "eval git push",
+        "xargs git push </dev/null",
+    ] {
+        let answer = fixture.claude(command, &fixture.project, None);
+        assert_eq!(decision(&answer), Some("ask"), "claude {command}: {answer}");
+    }
+}

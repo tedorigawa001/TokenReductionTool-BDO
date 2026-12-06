@@ -1084,6 +1084,11 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
     オプションは 1 語ずつ読む。書き換え用の `strip_git_global_opts` は変えていない。
   - 権限ルールが設定されていて実行内容を判定できない場合、Claude Code は書き換えずに確認を求める。
     Cursor の `preToolUse` と Gemini CLI では確認を強制できないため、理由を示してその呼び出しを止める。
+    「判定できない」のは、文字列でコマンドを渡すシェル（`sh -c`、`bash -lc`）、後ろにコマンドが続く
+    `eval`・`xargs`・`sudo` などの実行ラッパー、外せなかったオプション（`env -i`、`sudo -u`）、`find -exec`、
+    知らない git のオプションと alias。スクリプトファイルの実行（`bash build.sh`、`source …`、`. …`）と、
+    後ろに何もない `env`・`time` は含めない（最初はこれも含めていて、`Bash(*)` だけの設定でも `env` や
+    `bash build.sh` に確認を求め、Gemini では止めていた）。
   - Git のグローバルオプションは、引用符やエスケープを含む値も 1 引数として読み取る。
   - deny が前置きを外した形にだけ当たるときは、ホストは書かれたままのコマンドで判定するので当てられない。
     Claude Code と Cursor には、フックから明示的に deny を返す（`permissions::deny_hidden_from_host`）。

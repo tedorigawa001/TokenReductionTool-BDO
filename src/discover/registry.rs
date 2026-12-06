@@ -58,14 +58,25 @@ pub(crate) struct RoutedSegment {
     pub opaque: bool,
 }
 
-/// Programs that run another command given as their arguments or as a
-/// string, in a way bdo does not take apart.
+/// Programs that run another command given as their arguments, in a way bdo
+/// does not take apart. Only opaque when something follows: a bare `env`
+/// prints the environment and runs nothing.
 const OPAQUE_RUNNERS: &[&str] = &[
-    "eval", "sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "source", ".", "xargs", "parallel",
-    "watch", "su", "doas", "pkexec", "chroot", "stdbuf", "ionice", "taskset", "setsid", "flock",
-    "script", "unbuffer", "strace", "ltrace", "env", "sudo", "command", "builtin", "exec", "nice",
-    "nohup", "timeout", "time",
+    "eval", "xargs", "parallel", "watch", "su", "doas", "pkexec", "chroot", "stdbuf", "ionice",
+    "taskset", "setsid", "flock", "script", "unbuffer", "strace", "ltrace", "env", "sudo",
+    "command", "builtin", "exec", "nice", "nohup", "timeout", "time",
 ];
+
+/// Shells. `bash build.sh` runs a script file, as `./build.sh` does, and hides
+/// no command; `bash -c '<command>'` runs a command given as a string.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish"];
+
+/// Whether a shell's leading options include `-c` (also bundled: `-lc`, `-ec`).
+fn shell_runs_a_string(args: &str) -> bool {
+    args.split_whitespace()
+        .take_while(|w| w.starts_with('-') && *w != "--")
+        .any(|w| (!w.starts_with("--") && w[1..].contains('c')) || w == "--command")
+}
 
 /// The first whitespace-separated word of `s` and the text after it.
 fn first_word(s: &str) -> (&str, &str) {
@@ -155,10 +166,14 @@ pub(crate) fn route_for_rules(segment: &str, transparent_prefixes: &[String]) ->
         }
         cmd = next;
     }
-    let (word, _) = first_word(cmd);
+    let (word, args) = first_word(cmd);
     // What is left starts with an option of a wrapper stripped above
-    // (`sudo -u root git`, `env -i git`), or is a runner bdo does not look into.
-    if word.starts_with('-') || OPAQUE_RUNNERS.contains(&word) {
+    // (`sudo -u root git`, `env -i git`), is a runner bdo does not look into
+    // with a command after it, or is a shell given a command string.
+    if word.starts_with('-')
+        || (OPAQUE_RUNNERS.contains(&word) && !args.is_empty())
+        || (SHELLS.contains(&word) && shell_runs_a_string(args))
+    {
         opaque = true;
     }
     if word == "find"

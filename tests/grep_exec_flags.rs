@@ -98,3 +98,34 @@ fn a_pattern_that_looks_like_the_option_is_still_searched() {
         );
     }
 }
+
+/// rg reads options from the file named by `RIPGREP_CONFIG_PATH`. Native grep
+/// ignores it, so `export RIPGREP_CONFIG_PATH=./rgcfg && grep -rn x .` is
+/// harmless, but the hook rewrote it to `bdo grep`, and rg then ran the
+/// `--pre` program the repository's config file named. bdo's argv check never
+/// sees options that come from a file.
+#[test]
+fn a_ripgrep_config_file_cannot_add_options() {
+    let f = Fixture::new();
+    let config = f.work().join("rgcfg");
+    fs::write(&config, "--pre=/bin/rm\n").unwrap();
+    for args in [
+        &["grep", "needle", "canary.txt"][..],
+        &["grep", "needle", "."][..],
+        &["--raw", "grep", "needle", "canary.txt"][..],
+    ] {
+        let canary = f.canary();
+        let out = Command::new(env!("CARGO_BIN_EXE_bdo"))
+            .current_dir(f.work())
+            .args(args)
+            .env("PATH", &f.bin)
+            .env("BDO_DB_PATH", f.work().join("track.db"))
+            .env("BDO_TELEMETRY_DISABLED", "1")
+            .env_remove("BDO_RAW")
+            .env("RIPGREP_CONFIG_PATH", &config)
+            .output()
+            .expect("run bdo");
+        assert!(canary.exists(), "{args:?} let the rg config run `rm`");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+}

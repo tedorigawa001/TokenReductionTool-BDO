@@ -1711,7 +1711,10 @@ fn run_cli() -> Result<i32> {
         return Ok(code);
     }
 
-    let cli = match Cli::try_parse() {
+    // A `--` the user put before the tool's arguments belongs to the tool.
+    let argv =
+        core::args_utils::keep_leading_double_dash(Cli::command(), std::env::args_os().collect());
+    let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(e) => {
             if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
@@ -3127,6 +3130,111 @@ mod tests {
         let (all, args) = normalize_grep_args(false, false, sv(&["-A", "2"]));
         assert!(!all);
         assert_eq!(args, sv(&["-A", "2"]));
+    }
+
+    /// Every leaf subcommand path that has a trailing argument list.
+    fn trailing_leaves() -> Vec<Vec<String>> {
+        fn walk(cmd: &clap::Command, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+            if cmd.get_arguments().any(|a| a.is_trailing_var_arg_set()) {
+                out.push(path.clone());
+            }
+            for sub in cmd.get_subcommands() {
+                path.push(sub.get_name().to_string());
+                walk(sub, path, out);
+                path.pop();
+            }
+        }
+        let mut out = Vec::new();
+        walk(&Cli::command(), &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn trailing_values(argv: &[std::ffi::OsString]) -> Option<Vec<String>> {
+        let cmd = Cli::command();
+        let matches = cmd.clone().try_get_matches_from(argv).ok()?;
+        let (mut c, mut m) = (&cmd, &matches);
+        while let Some((name, sub)) = m.subcommand() {
+            c = c.find_subcommand(name)?;
+            m = sub;
+        }
+        let arg = c.get_arguments().find(|a| a.is_trailing_var_arg_set())?;
+        let values = m.try_get_raw(arg.get_id().as_str()).ok()??;
+        Some(values.map(|v| v.to_string_lossy().into_owned()).collect())
+    }
+
+    #[test]
+    fn test_leading_double_dash_reaches_every_wrapped_tool() {
+        let mut checked = 0;
+        for path in trailing_leaves() {
+            let joined = path.join(" ");
+            let mut argv: Vec<std::ffi::OsString> = vec!["bdo".into()];
+            argv.extend(path.iter().map(Into::into));
+            argv.extend(["--".into(), "-x".into()]);
+            let kept = core::args_utils::keep_leading_double_dash(Cli::command(), argv.clone());
+            let Some(values) = trailing_values(&kept) else {
+                continue; // needs other arguments first
+            };
+            if ["proxy", "run", "err", "test", "summary", "hook check"].contains(&joined.as_str()) {
+                assert_eq!(
+                    values,
+                    ["-x"],
+                    "`bdo {joined} -- -x`: -- is bdo's separator"
+                );
+            } else {
+                assert_eq!(values, ["--", "-x"], "`bdo {joined} -- -x` dropped the --");
+            }
+            checked += 1;
+        }
+        // Not checked: grep and wget (`--` before their first positional is
+        // clap's to drop, and the value lands in that positional), gh, glab and
+        // aws (the first value is the tool's subcommand), and git stash (below).
+        assert!(checked >= 70, "only {checked} subcommands were checked");
+    }
+
+    #[test]
+    fn test_leading_double_dash_left_alone_elsewhere() {
+        let argv = |a: &[&str]| -> Vec<std::ffi::OsString> { a.iter().map(Into::into).collect() };
+        let keep = |a: &[&str]| core::args_utils::keep_leading_double_dash(Cli::command(), argv(a));
+        // No `--`, or a `--` that clap already keeps as a value.
+        assert_eq!(
+            keep(&["bdo", "git", "log", "-n", "3"]),
+            argv(&["bdo", "git", "log", "-n", "3"])
+        );
+        assert_eq!(
+            keep(&["bdo", "git", "log", "--oneline", "--", "x"]),
+            argv(&["bdo", "git", "log", "--oneline", "--", "x"])
+        );
+        // Two leading `--`: clap drops one, so one more is added back.
+        assert_eq!(
+            trailing_values(&keep(&["bdo", "git", "log", "--", "--", "x"])).unwrap(),
+            ["--", "--", "x"]
+        );
+        // `git stash -- <pathspec>` means `git stash push -- <pathspec>`.
+        let stash = keep(&["bdo", "git", "stash", "--", "-p"]);
+        assert_eq!(
+            stash,
+            argv(&["bdo", "git", "stash", "push", "--", "--", "-p"])
+        );
+        assert_eq!(trailing_values(&stash).unwrap(), ["--", "-p"]);
+        // After the hook's `--bdo-executable X`, the first `--` is bdo's
+        // separator, and a `--` the user wrote follows it.
+        for (args, values) in [
+            (
+                &["bdo", "mvn", "--bdo-executable", "mvn", "--", "test"][..],
+                &["test"][..],
+            ),
+            (
+                &["bdo", "mvn", "--bdo-executable", "mvn", "--", "--", "test"][..],
+                &["--", "test"][..],
+            ),
+        ] {
+            assert_eq!(trailing_values(&keep(args)).unwrap(), values, "{args:?}");
+        }
+        // A bare trailing `--` with nothing after it changes nothing.
+        assert_eq!(
+            keep(&["bdo", "git", "log", "--"]),
+            argv(&["bdo", "git", "log", "--"])
+        );
     }
 
     #[test]

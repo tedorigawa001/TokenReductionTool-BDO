@@ -6,6 +6,88 @@
 /// Returns `parsed_args` unchanged when `raw_args` has the same or fewer `--` tokens
 /// than `parsed_args` (nothing was consumed). Otherwise restores all consumed `--` at
 /// their original positions by returning the user-args suffix of `raw_args` verbatim.
+use std::ffi::{OsStr, OsString};
+
+/// Subcommands whose trailing arguments are a command line for bdo to run.
+/// There a leading `--` is bdo's own separator (`bdo proxy -- git log`), so it
+/// is dropped as before.
+const COMMAND_RUNNERS: &[&str] = &["proxy", "run", "err", "test", "summary", "hook check"];
+
+/// `argv` with a leading `--` doubled where clap would otherwise drop it.
+///
+/// clap reads a `--` that comes before the trailing arguments as its own
+/// end-of-options marker and drops it, so `bdo git log -- --output=x` would
+/// run `git log --output=x`: the pathspec becomes an option. Doubling that `--`
+/// makes clap keep the second one as the first trailing value, and the tool
+/// gets the command as it was written.
+///
+/// `argv` is returned unchanged when it has no `--`, does not parse, or the
+/// leaf subcommand takes a command line to run ([`COMMAND_RUNNERS`]).
+pub fn keep_leading_double_dash(cmd: clap::Command, argv: Vec<OsString>) -> Vec<OsString> {
+    if !argv.iter().any(|a| a == "--") {
+        return argv;
+    }
+    let Ok(matches) = cmd.clone().try_get_matches_from(&argv) else {
+        return argv;
+    };
+    let mut leaf_cmd = &cmd;
+    let mut leaf = &matches;
+    let mut path: Vec<&str> = Vec::new();
+    while let Some((name, sub)) = leaf.subcommand() {
+        match leaf_cmd.find_subcommand(name) {
+            Some(c) => leaf_cmd = c,
+            None => return argv,
+        }
+        path.push(name);
+        leaf = sub;
+    }
+    if COMMAND_RUNNERS.contains(&path.join(" ").as_str()) {
+        return argv;
+    }
+    // The hook rewrites `mvn …` to `bdo mvn --bdo-executable mvn -- …`. That
+    // `--` is bdo's own, between its private selector and the tool's arguments
+    // (see `discover::registry`), and clap is right to drop it.
+    if matches!(leaf.try_get_raw("bdo_executable"), Ok(Some(_))) {
+        return argv;
+    }
+    // `git stash -- <pathspec>` is `git stash push -- <pathspec>`. bdo's `stash`
+    // reads its first value as the stash subcommand, so without `push` the
+    // pathspec would become one (`git stash -- -p` ran `git stash push -p`).
+    if path == ["git", "stash"] && leaf.get_one::<String>("subcommand").is_some() {
+        if let Some(i) = argv.iter().position(|a| a == "stash") {
+            if argv.get(i + 1).is_some_and(|a| a == "--") {
+                let mut with_push = argv.clone();
+                with_push.insert(i + 1, OsString::from("push"));
+                return keep_leading_double_dash(cmd, with_push);
+            }
+        }
+    }
+    for arg in leaf_cmd.get_arguments() {
+        if !arg.is_trailing_var_arg_set() {
+            continue;
+        }
+        let Ok(Some(values)) = leaf.try_get_raw(arg.get_id().as_str()) else {
+            continue;
+        };
+        let values: Vec<&OsStr> = values.collect();
+        // The trailing values run to the end of argv. If the token just before
+        // them is a `--`, clap took it as its marker.
+        let Some(start) = argv.len().checked_sub(values.len()) else {
+            continue;
+        };
+        let is_suffix = argv[start..]
+            .iter()
+            .zip(&values)
+            .all(|(a, v)| a.as_os_str() == *v);
+        if is_suffix && start > 0 && argv[start - 1] == "--" {
+            let mut kept = argv.clone();
+            kept.insert(start, OsString::from("--"));
+            return kept;
+        }
+    }
+    argv
+}
+
 pub fn restore_double_dash(parsed_args: &[String]) -> Vec<String> {
     let raw_args: Vec<String> = std::env::args().collect();
     restore_double_dash_with_raw(parsed_args, &raw_args)

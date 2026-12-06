@@ -189,7 +189,11 @@ fn build_rg_args(
     extra_args: &[String],
     nul_separated: bool,
 ) -> Vec<String> {
-    let mut args = Vec::new();
+    // --no-config: rg reads options from the file named by RIPGREP_CONFIG_PATH,
+    // which grep ignores. A config there can add `--pre <program>`, which the
+    // argv check in `run` never sees, and any option in it changes what this
+    // translation of grep finds and how its output parses.
+    let mut args = vec!["--no-config".to_string()];
 
     // --no-ignore-vcs: match grep -r behavior (don't skip .gitignore'd files).
     // Without this, rg returns 0 matches for files in .gitignore, causing

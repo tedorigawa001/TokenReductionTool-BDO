@@ -8,6 +8,8 @@ use super::lexer::{
 };
 use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES};
 
+const RG_CONFIG_PATH: &str = "RIPGREP_CONFIG_PATH";
+
 /// Result of classifying a command.
 #[derive(Debug, PartialEq)]
 pub enum Classification {
@@ -775,6 +777,16 @@ pub fn rewrite_command(
     excluded: &[String],
     transparent_prefixes: &[String],
 ) -> Option<String> {
+    let inherited_rg_config = std::env::var_os(RG_CONFIG_PATH).is_some_and(|path| !path.is_empty());
+    rewrite_command_with_rg_config(cmd, excluded, transparent_prefixes, inherited_rg_config)
+}
+
+fn rewrite_command_with_rg_config(
+    cmd: &str,
+    excluded: &[String],
+    transparent_prefixes: &[String],
+    inherited_rg_config: bool,
+) -> Option<String> {
     // Bash line continuations (`\<NL>`, `\<CRLF>`) and the leading whitespace that
     // follows are syntactically equivalent to a single space, but `cmd.trim()` does
     // not unwrap them so a leading backslash-newline used to defeat the whole matcher.
@@ -807,16 +819,32 @@ pub fn rewrite_command(
         return Some(trimmed.to_string());
     }
 
-    rewrite_compound(trimmed, &compiled, &normalized_prefixes)
+    rewrite_compound(trimmed, compiled, &normalized_prefixes, inherited_rg_config)
 }
 
 /// Rewrite a compound command (with `&&`, `||`, `;`, `|`) by rewriting each segment.
 fn rewrite_compound(
     cmd: &str,
-    excluded: &[ExcludePattern],
+    mut excluded: Vec<ExcludePattern>,
     transparent_prefixes: &[String],
+    inherited_rg_config: bool,
 ) -> Option<String> {
     let tokens = tokenize(cmd);
+    // bdo grep suppresses rg's config to match native grep. Leave native rg
+    // alone when it may use a config, including a shell assignment earlier
+    // in the same command. Don't open or interpret the config file here.
+    if inherited_rg_config
+        || tokens.iter().any(|token| {
+            token.kind == TokenKind::Arg
+                && token
+                    .value
+                    .trim_start_matches(['\'', '"', ':'])
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case(RG_CONFIG_PATH))
+        })
+    {
+        excluded.push(ExcludePattern::Prefix("rg ".into()));
+    }
     let mut result = String::with_capacity(cmd.len() + 32);
     let mut any_changed = false;
     let mut seg_start: usize = 0;
@@ -828,7 +856,7 @@ fn rewrite_compound(
         match tok.kind {
             TokenKind::Operator => {
                 let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
+                let rewritten = rewrite_segment(seg, &excluded, transparent_prefixes)
                     .unwrap_or_else(|| seg.to_string());
                 if rewritten != seg {
                     any_changed = true;
@@ -882,7 +910,7 @@ fn rewrite_compound(
             }
             TokenKind::Shellism if tok.value == "&" => {
                 let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
+                let rewritten = rewrite_segment(seg, &excluded, transparent_prefixes)
                     .unwrap_or_else(|| seg.to_string());
                 if rewritten != seg {
                     any_changed = true;
@@ -900,7 +928,7 @@ fn rewrite_compound(
 
     let seg = cmd[seg_start..].trim();
     let rewritten =
-        rewrite_segment(seg, excluded, transparent_prefixes).unwrap_or_else(|| seg.to_string());
+        rewrite_segment(seg, &excluded, transparent_prefixes).unwrap_or_else(|| seg.to_string());
     if rewritten != seg {
         any_changed = true;
     }
@@ -1810,6 +1838,22 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_keeps_native_rg_after_an_in_command_config_assignment() {
+        assert_eq!(
+            rewrite_command_with_rg_config(
+                "export RIPGREP_CONFIG_PATH='./rg settings.conf' && rg needle . && grep needle .",
+                &[],
+                &[],
+                false,
+            ),
+            Some(
+                "export RIPGREP_CONFIG_PATH='./rg settings.conf' && rg needle . && bdo grep needle ."
+                    .into()
+            )
+        );
+    }
+
+    #[test]
     fn test_rewrite_tsc() {
         let commands = vec![
             "npm exec tsc",
@@ -1864,7 +1908,7 @@ mod tests {
     #[test]
     fn test_rewrite_rg_pattern() {
         assert_eq!(
-            rewrite_command_no_prefixes("rg \"fn main\"", &[]),
+            rewrite_command_with_rg_config("rg \"fn main\"", &[], &[], false),
             Some("bdo grep \"fn main\"".into())
         );
     }

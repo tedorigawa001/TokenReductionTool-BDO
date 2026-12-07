@@ -5,6 +5,53 @@ All notable changes to Bushido (bdo) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.8] (2026-12-07)
+
+### Security
+
+These fixes complete the code audit of bdo itself.
+
+- **A missing JavaScript tool no longer runs a program the repository chooses.** When
+  vitest, jest, prettier, biome, a JS linter, playwright, next, tsc or prisma was not on
+  PATH, bdo ran it through `yarn exec`, `pnpm exec` or `npx`. Those read the repository's
+  `yarnPath`, `packageManager` or `.npmrc`, which can run other code or download a
+  package. bdo now runs the tool from PATH, or directly from `node_modules/.bin` between
+  the current directory and the repository root, and fails if it is in neither place.
+  No package manager starts. `bdo test --changed` does the same.
+- **The uv fallback for `bdo pip` ignores repository config.** With no `pip` on PATH,
+  bdo runs `uv pip` with `UV_NO_CONFIG=1`, so a repository's `uv.toml` or `[tool.uv]`
+  cannot choose the package index.
+- **Secrets in more forms are masked before bdo stores a command.** This covers
+  `Authorization` with any scheme and `Proxy-Authorization`, `X-*-Key` headers, a token
+  as the whole URL userinfo, `?auth=` and `?apikey=`, `*_KEY=`, `*_PASS=` and `*_PWD=`,
+  `sshpass -p`, `redis-cli -a`, curl `--oauth2-bearer`, `-U` and `--proxy-user`.
+- **Output a repository controls can no longer forge bdo's summaries.**
+  - `bdo rspec` uses only the summary that follows RSpec's `Finished in` line. A spec
+    that printed `0 examples, 0 failures` hid the real failures.
+  - `bdo git log` separates commits with NUL. A commit body could fake extra commits.
+- **Repository files are read with a size limit.** `bdo dotnet test` (`*.csproj`,
+  `Directory.Build.props`, `global.json`) and `.bdo/filters.toml` read at most 1 MiB of a
+  regular file, so a FIFO no longer hangs bdo. `.bdo/filters.toml` is opened inside the
+  project with links refused.
+- **Reports no longer pass control bytes to the terminal.** `gain --failures`, `learn`,
+  `discover` and `hook-audit` show ESC, BEL and other control characters escaped.
+
+### Fixed
+
+- **`bdo git diff` and `bdo git show` keep what git reports.** A failing diff, the output
+  of `--check`, `--exit-code`, `--name-only`, `--name-status`, `--raw` and `--quiet`, and
+  `--output=FILE` now behave as with git, with git's exit code. `--no-index` and `-z` are
+  passed through byte for byte. `bdo git diff --raw` reaches git.
+- **Reports no longer panic on multibyte text.** `gain --failures`, `find` and `session`
+  cut text by character.
+- **`bdo vitest` and `bdo jest` keep the user's arguments.** Only a leading `run` is
+  dropped, so `-t run` keeps its meaning, and everything after `--` is passed unchanged.
+  With the user's own `--reporter`, `--reporters`, `--outputFile` or `--json`, bdo does
+  not add its JSON reporter and shows the output unfiltered.
+- **`bdo gh repo view`** puts its `--json` before the user's arguments, and passes
+  `--web`, `--jq`, `--template`, `--json` and `--branch` to gh unchanged.
+- **`bdo git log -z`** counts commits correctly.
+
 ## [0.51.7] (2026-12-06)
 
 ### Security

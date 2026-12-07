@@ -5,6 +5,52 @@ All notable changes to Bushido (bdo) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.9] (2026-12-07)
+
+### Security
+
+The low-severity findings from the code audit of bdo itself.
+
+- **The hook applies policy from outside your own settings files, or does not rewrite.**
+  A deny in Claude Code's managed settings, or in Gemini CLI's system settings or policy
+  files, was not seen. A user allow such as `Bash(git:*)` then rewrote `git push` to
+  `bdo git push` and allowed it, and the host's deny did not match the rewritten command.
+  - Claude Code: `managed-settings.json` and `managed-settings.d/*.json` are read.
+    `allowManagedPermissionRulesOnly` is honored. While server-managed settings, a macOS
+    configuration profile or, under WSL, Windows managed settings exist, the hook leaves
+    every command as written. User settings are read under `CLAUDE_CONFIG_DIR`.
+  - Gemini CLI: system settings and system defaults add their deny lists. While either
+    exists, or a policy TOML file or `policyPaths`/`adminPolicyPaths` is set, the hook
+    does not rewrite.
+  - Rules given on the agent's command line (`--disallowedTools`, `--settings`,
+    `--admin-policy`) cannot be seen; the README says how to cover them.
+- **A settings file that exists but cannot be read stops the rewrite.** Malformed JSON,
+  a FIFO, a file over 1 MiB, a dangling link or a link loop used to be skipped, while
+  other files' allow rules still applied.
+- **`head` and `tail` across a newline are not rewritten.** `tail -n<newline>5 x` runs
+  two commands in the shell; it was rewritten to one `bdo read x` and allowed.
+- **No shared `/tmp` fallbacks.** Without a per-user data directory, the telemetry salt
+  and the hook audit log were written under `/tmp`, where other users can create the
+  directories first. bdo now writes nothing there, and `telemetry forget` no longer
+  tries to delete `./bdo/history.db`.
+- **serde_json 1.0.157** (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+
+### Fixed
+
+- **`bdo find`** runs native find for anything its own walker cannot answer, such as
+  `-user`, `-L`, `-newer`, `-type l` or a second path. These were ignored, and every file
+  was listed. Find actions (`-exec`, `-delete`, …) are still refused.
+- **`bdo grep`** translates grep's `-z` to rg's `--null-data`, drops `-r` (rg's
+  `--replace`) and maps `-R` to `--follow`. A trailing `-rn` used to replace every match
+  with `n`.
+- **`bdo curl`** adds `-S`, so curl's own errors are shown, unless you pass `-s`.
+- **`bdo aws`** with `--output` or `--query` runs aws unfiltered; bdo no longer adds
+  `--output json` over yours.
+- **`bdo hook-audit`** reads at most the last 16 MiB of a regular file; a FIFO no longer
+  hangs it.
+- **Project-scoped `bdo gain`** matches the project path literally; `*`, `?` and `[` in
+  it no longer act as wildcards.
+
 ## [0.51.8] (2026-12-07)
 
 ### Security

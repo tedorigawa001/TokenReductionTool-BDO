@@ -257,26 +257,13 @@ fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut unusable = false;
 
     for path in get_settings_paths() {
-        if !path.exists() {
-            continue;
-        }
-        // Linked settings are a normal setup; FIFOs, devices and oversized
-        // files cannot be read.
-        let Some(content) = read_text(&path, Links::Follow) else {
-            eprintln!(
-                "[bdo] warning: cannot read permissions from {}",
-                path.display()
-            );
-            unusable = true;
-            continue;
-        };
-        let Ok(json) = serde_json::from_str::<Value>(&content) else {
-            eprintln!(
-                "[bdo] warning: failed to parse permissions from {}",
-                path.display()
-            );
-            unusable = true;
-            continue;
+        let json = match read_settings(&path) {
+            Ok(Some(json)) => json,
+            Ok(None) => continue,
+            Err(()) => {
+                unusable = true;
+                continue;
+            }
         };
         let Some(permissions) = json.get("permissions") else {
             continue;
@@ -328,18 +315,43 @@ fn get_settings_paths() -> Vec<PathBuf> {
     paths
 }
 
-fn read_json(path: &std::path::Path) -> Option<Value> {
-    let content = read_text(path, Links::Follow)?;
-    match serde_json::from_str::<Value>(&content) {
-        Ok(v) => Some(v),
-        Err(_) => {
-            eprintln!(
-                "[bdo] warning: failed to parse permissions from {}",
-                path.display()
-            );
-            None
+// Only a confirmed absence can be ignored. Check the link itself so a
+// dangling link is still a configured file, then follow valid links as usual.
+fn read_settings(path: &std::path::Path) -> Result<Option<Value>, ()> {
+    let unreadable = || {
+        eprintln!(
+            "[bdo] warning: cannot read permissions from {}",
+            path.display()
+        )
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling .claude or .gemini directory link also yields ENOENT.
+            let dir = path.parent().ok_or_else(unreadable)?;
+            match std::fs::symlink_metadata(dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Ok(meta) if meta.is_dir() || (meta.is_symlink() && dir.is_dir()) => {
+                    return Ok(None)
+                }
+                _ => {
+                    unreadable();
+                    return Err(());
+                }
+            }
         }
+        Err(_) => {
+            unreadable();
+            return Err(());
+        }
+        Ok(_) => {}
     }
+    let content = read_text(path, Links::Follow).ok_or_else(unreadable)?;
+    serde_json::from_str(&content).map(Some).map_err(|_| {
+        eprintln!(
+            "[bdo] warning: failed to parse permissions from {}",
+            path.display()
+        );
+    })
 }
 
 fn append_wrapped_rules(rules_value: Option<&Value>, prefixes: &[&str], target: &mut Vec<String>) {
@@ -364,14 +376,16 @@ fn append_wrapped_rules(rules_value: Option<&Value>, prefixes: &[&str], target: 
 // Global config only. Bushido auto-allows only the globally-trusted subset; anything
 // else defers to the host, which applies its own project config and folder-trust.
 // This keeps Bushido's allow set a subset of the host's — never more permissive.
-fn global_config(dir: &str, file: &str) -> Option<Value> {
-    read_json(&dirs::home_dir()?.join(dir).join(file))
+fn global_config(dir: &str, file: &str) -> Result<Option<Value>, ()> {
+    read_settings(&dirs::home_dir().ok_or(())?.join(dir).join(file))
 }
 
 fn load_cursor_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut deny = Vec::new();
     let mut allow = Vec::new();
     if let Some(perms) = global_config(CURSOR_DIR, "cli-config.json")
+        .ok()
+        .flatten()
         .as_ref()
         .and_then(|j| j.get("permissions"))
     {
@@ -386,10 +400,12 @@ fn load_cursor_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
 // only via GEMINI_CLI_TRUST_WORKSPACE here (dialog-only trust is treated as
 // untrusted → global, which is safe: never more permissive than the host).
 ///
-/// The second value is true when the project file exists but cannot be used:
-/// it may exclude what the global file allows, so no allow rule counts then.
+/// The second value disables allows if settings or folder trust are uncertain.
 fn gemini_settings() -> (Option<Value>, bool) {
-    let global = global_config(GEMINI_DIR, SETTINGS_JSON);
+    let Ok(global) = global_config(GEMINI_DIR, SETTINGS_JSON) else {
+        // Unknown folder trust must not enable project permissions.
+        return (None, true);
+    };
     let trusted = std::env::var("GEMINI_CLI_TRUST_WORKSPACE").as_deref() == Ok("true")
         || !global
             .as_ref()
@@ -398,15 +414,31 @@ fn gemini_settings() -> (Option<Value>, bool) {
                     .and_then(Value::as_bool)
             })
             .unwrap_or(false);
-    if trusted {
-        if let Some(root) = find_project_root() {
-            let project = root.join(GEMINI_DIR).join(SETTINGS_JSON);
-            if let Some(v) = read_json(&project) {
-                return (Some(v), false);
-            }
-            if project.exists() {
-                return (global, true);
-            }
+    if !trusted {
+        return (global, false);
+    }
+    // Gemini workspaces need neither .claude nor Git. Do not mistake the
+    // user's global settings for project settings or cross a repository root.
+    let Ok(cwd) = std::env::current_dir() else {
+        return (global, true);
+    };
+    // `cwd` is a resolved path; HOME may name the home directory through a link.
+    let home = dirs::home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+    for dir in cwd.ancestors() {
+        if Some(dir) == home.as_deref() || dir.parent().is_none() {
+            break;
+        }
+        let repo_root = match dir.join(".git").try_exists() {
+            Ok(found) => found,
+            Err(_) => return (global, true),
+        };
+        match read_settings(&dir.join(GEMINI_DIR).join(SETTINGS_JSON)) {
+            // An ancestor outside a known workspace may restrict access,
+            // but must not grant new permissions on its own.
+            Ok(Some(v)) => return (Some(v), dir != cwd && !repo_root),
+            Err(()) => return (global, true),
+            Ok(None) if repo_root => break,
+            Ok(None) => {}
         }
     }
     (global, false)

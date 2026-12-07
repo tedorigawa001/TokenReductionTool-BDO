@@ -39,12 +39,16 @@ impl Fixture {
     }
 
     fn hook(&self, host: &str, tool: &str, command: &str) -> Value {
+        self.hook_at(&self.project, &self.home, host, tool, command)
+    }
+
+    fn hook_at(&self, cwd: &Path, home: &Path, host: &str, tool: &str, command: &str) -> Value {
         let mut child = Command::new(env!("CARGO_BIN_EXE_bdo"))
             .args(["hook", host])
-            .current_dir(&self.project)
+            .current_dir(cwd)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("HOME", &self.home)
+            .env("HOME", home)
             .env("BDO_DB_PATH", self.home.join("history.db"))
             .env("BDO_TELEMETRY_DISABLED", "1")
             .env("CLAUDE_PROJECT_DIR", &self.project)
@@ -56,7 +60,7 @@ impl Fixture {
         let payload = json!({
             "tool_name": tool,
             "tool_input": { "command": command },
-            "cwd": self.project,
+            "cwd": cwd,
         });
         child
             .stdin
@@ -122,9 +126,16 @@ fn head_and_tail_across_a_newline_are_not_rewritten() {
 
 #[test]
 fn an_unreadable_claude_settings_file_means_no_allow() {
-    // A malformed user file, a FIFO and an oversized file.
+    // Link errors must not look like an absent settings file.
     type Setup = fn(&Fixture);
-    let cases: [(&str, Setup); 3] = [
+    let cases: [(&str, Setup); 5] = [
+        ("broken link", |f| {
+            std::os::unix::fs::symlink("missing", f.home.join(".claude/settings.json")).unwrap();
+        }),
+        ("metadata error", |f| {
+            let path = f.project.join(".claude/settings.local.json");
+            std::os::unix::fs::symlink("settings.local.json", path).unwrap();
+        }),
         ("malformed", |f| {
             f.write(&f.home.join(".claude/settings.json"), "{ not json");
         }),
@@ -152,6 +163,55 @@ fn an_unreadable_claude_settings_file_means_no_allow() {
 }
 
 #[test]
+fn claude_follows_valid_settings_directory_links_but_not_broken_ones() {
+    let f = Fixture::new();
+    f.allow_everything();
+    let dir = f.home.join(".claude");
+    fs::remove_dir(&dir).unwrap();
+    std::os::unix::fs::symlink("config", &dir).unwrap();
+    let target = f.home.join("config");
+    fs::create_dir(&target).unwrap();
+    assert!(allowed(&f.claude("git status")));
+    fs::remove_dir(target).unwrap();
+    assert!(!allowed(&f.claude("git status")));
+}
+
+#[test]
+fn gemini_global_error_disables_project_allow() {
+    let f = Fixture::new();
+    f.write(
+        &f.project.join(".gemini/settings.json"),
+        r#"{"tools":{"allowed":["run_shell_command(git)"]}}"#,
+    );
+    let run = || f.hook("gemini", "run_shell_command", "git status");
+    assert!(run()
+        .pointer("/hookSpecificOutput/tool_input/command")
+        .is_some());
+    f.write(&f.home.join(".gemini/settings.json"), "{ broken");
+    assert_eq!(run(), json!({}));
+}
+
+#[test]
+fn gemini_only_workspace_honors_project_settings() {
+    let f = Fixture::new();
+    fs::remove_dir(f.project.join(".claude")).unwrap();
+    f.write(
+        &f.home.join(".gemini/settings.json"),
+        r#"{"tools":{"allowed":["run_shell_command(git)"]}}"#,
+    );
+    let run = || f.hook("gemini", "run_shell_command", "git status");
+    assert!(run()
+        .pointer("/hookSpecificOutput/tool_input/command")
+        .is_some());
+    let project = f.project.join(".gemini/settings.json");
+    f.write(&project, "{ broken");
+    assert_eq!(run(), json!({}));
+    fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink("settings.json", &project).unwrap();
+    assert_eq!(run(), json!({}));
+}
+
+#[test]
 fn an_unreadable_gemini_project_file_means_no_allow() {
     let fixture = Fixture::new();
     fixture.write(
@@ -168,4 +228,29 @@ fn an_unreadable_gemini_project_file_means_no_allow() {
     fixture.write(&fixture.project.join(".gemini/settings.json"), "{ not json");
     let answer = fixture.hook("gemini", "run_shell_command", "git status");
     assert_eq!(answer, json!({}), "{answer}");
+}
+
+/// Gemini reads the user's file as global settings, not as a project's,
+/// also when HOME names the home directory through a link.
+#[test]
+fn gemini_stops_at_a_linked_home() {
+    let f = Fixture::new();
+    f.write(
+        &f.home.join(".gemini/settings.json"),
+        r#"{"tools":{"allowed":["run_shell_command(git)"]}}"#,
+    );
+    let work = f.home.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let link = f.home.parent().unwrap().join("home-link");
+    std::os::unix::fs::symlink(&f.home, &link).unwrap();
+    for home in [&f.home, &link] {
+        let answer = f.hook_at(&work, home, "gemini", "run_shell_command", "git status");
+        assert!(
+            answer
+                .pointer("/hookSpecificOutput/tool_input/command")
+                .is_some(),
+            "HOME={}: {answer}",
+            home.display()
+        );
+    }
 }

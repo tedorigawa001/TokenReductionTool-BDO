@@ -53,7 +53,10 @@ fn proxy_records_the_executable_separately_from_the_display_string() {
     let folder = home.join("Private Folder");
     std::fs::create_dir(&folder).unwrap();
     let tool = folder.join("my echo");
-    std::os::unix::fs::symlink("/bin/echo", &tool).unwrap();
+    // A script, not a link to /bin/echo: a multi-call coreutils (uutils on
+    // the Ubuntu runner) refuses to run under a name it does not know.
+    std::fs::write(&tool, "#!/bin/sh\necho \"$@\"\n").unwrap();
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let out = bdo(&home, &["proxy", tool.to_str().unwrap(), "hello"]);
     assert!(out.status.success(), "{out:?}");
     let (label, display): (String, String) = db

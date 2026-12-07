@@ -1317,6 +1317,14 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
     allow を取り込む。`allowManagedPermissionRulesOnly` が false 以外なら、managed 以外の allow を数えない。
     サーバー管理設定のキャッシュ（`~/.claude/remote-settings.json`）と macOS の構成プロファイルは中身を
     読まず、あれば allow も ask も数えない（書き換えずにホストに任せる）。
+  - WSL では、Claude Code が Windows 側の managed settings（`/mnt/c/Program Files/ClaudeCode`）を
+    `/etc/claude-code` より先に使うことがある（`wslInheritsWindowsSettings`。本体 2.1.191 のコードで確認、
+    文書にはない）。そこに設定ファイルがあれば書き換えない。macOS のユーザーごとのプロファイルは、
+    ユーザー名（本体はパスワードデータベースから取る）に頼らず、`/Library/Managed Preferences` の
+    すべてのサブディレクトリで探す。
+  - ユーザーの設定とサーバー管理設定のキャッシュは `CLAUDE_CONFIG_DIR`（既定は `~/.claude`）の下を見る
+    （本体と同じ）。`allowManagedPermissionRulesOnly` のときは managed 以外の deny と ask も数えない。
+    書き換えないときは、展開（`"$X"`）から出る Ask も Default にする。
   - 読めない設定ファイルがあるときも、allow に加えて ask を数えない（ask の書き換えでも、見えない deny を
     すり抜けるため）。
   - Gemini: システム設定とシステムの既定値（`GEMINI_CLI_SYSTEM_SETTINGS_PATH`・`..._DEFAULTS_PATH` を含む）の
@@ -1325,4 +1333,4 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
     ポリシーは Gemini 側で無効なので見ない。
   - コマンドラインのルール（`--disallowedTools`・`--settings`・`--admin-policy`）と Windows のレジストリは
     見えない。README に書いた。
-- **テスト**: `permissions.rs` の単体テスト 7 件、`tests/hook_managed_settings.rs`（5 件。すべて修正前に失敗）。
+- **テスト**: `permissions.rs` の単体テスト 10 件、`tests/hook_managed_settings.rs`（6 件）。

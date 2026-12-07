@@ -53,10 +53,6 @@ impl Fixture {
                 "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
                 self.root.join("system/settings.json"),
             )
-            .env(
-                "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
-                self.root.join("system/system-defaults.json"),
-            )
             .envs(env.iter().map(|(k, v)| (*k, *v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -134,8 +130,21 @@ fn gemini_system_settings_deny_and_stop_the_rewrite() {
 fn gemini_system_defaults_stop_the_rewrite() {
     let f = Fixture::new();
     f.allow_git_for_gemini();
+    assert!(rewritten(&f.gemini("git status")));
     f.write(&f.root.join("system/system-defaults.json"), "{}");
     assert_eq!(f.gemini("git status"), json!({}));
+    let custom = f.root.join("custom/defaults.json");
+    let run = || {
+        f.hook(
+            "gemini",
+            "run_shell_command",
+            "git status",
+            &[("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", &custom)],
+        )
+    };
+    assert!(rewritten(&run()));
+    f.write(&custom, "{}");
+    assert_eq!(run(), json!({}));
 }
 
 #[test]
@@ -170,11 +179,39 @@ fn gemini_settings_naming_policy_paths_stop_the_rewrite() {
 }
 
 #[test]
+fn claude_config_override_covers_user_rules_and_server_cache() {
+    let f = Fixture::new();
+    let config = f.root.join("custom");
+    f.write(
+        &config.join("settings.json"),
+        r#"{"permissions":{"allow":["Bash(git status)"]}}"#,
+    );
+    f.write(
+        &config.join("settings.local.json"),
+        r#"{"permissions":{"ask":["Bash(git log)"]}}"#,
+    );
+    f.write(&f.home.join(".claude/remote-settings.json"), "{}");
+    let run = |cmd| f.hook("claude", "Bash", cmd, &[("CLAUDE_CONFIG_DIR", &config)]);
+    for (cmd, decision) in [("git status", "allow"), ("git log", "ask")] {
+        assert_eq!(
+            run(cmd).pointer("/hookSpecificOutput/permissionDecision"),
+            Some(&json!(decision))
+        );
+    }
+    f.write(&config.join("remote-settings.json"), "{}");
+    for cmd in ["git status", "git log"] {
+        assert!(run(cmd)
+            .pointer("/hookSpecificOutput/updatedInput")
+            .is_none());
+    }
+}
+
+#[test]
 fn claude_server_managed_settings_stop_the_rewrite() {
     let f = Fixture::new();
     f.write(
         &f.home.join(".claude/settings.json"),
-        r#"{"permissions":{"allow":["Bash(git:*)"],"ask":["Bash(git push:*)"]}}"#,
+        r#"{"permissions":{"allow":["Bash(git:*)"],"ask":["Bash(git push:*)"],"deny":["Bash(git status --ignored)"]}}"#,
     );
     let claude = |command| f.hook("claude", "Bash", command, &[]);
     let decision = |answer: &Value| {
@@ -184,9 +221,11 @@ fn claude_server_managed_settings_stop_the_rewrite() {
     };
     assert_eq!(decision(&claude("git status")), Some(json!("allow")));
     assert_eq!(decision(&claude("git push")), Some(json!("ask")));
+    let expansion = r#"git status "$X""#;
+    assert_eq!(decision(&claude(expansion)), Some(json!("ask")));
 
     f.write(&f.home.join(".claude/remote-settings.json"), "{}");
-    for command in ["git status", "git push"] {
+    for command in ["git status", "git push", expansion] {
         let answer = claude(command);
         assert!(
             !answer.to_string().contains("bdo git"),

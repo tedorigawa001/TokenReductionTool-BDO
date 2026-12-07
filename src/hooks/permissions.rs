@@ -38,12 +38,23 @@ pub enum Host {
     Gemini,
 }
 
-pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
-    let (deny_rules, ask_rules, allow_rules) = match host {
+struct LoadedRules {
+    deny: Vec<String>,
+    ask: Vec<String>,
+    allow: Vec<String>,
+    defer_rewrite: bool,
+}
+
+fn load_rules(host: Host) -> LoadedRules {
+    match host {
         Host::Claude => load_permission_rules(),
         Host::Cursor => load_cursor_rules(),
         Host::Gemini => load_gemini_rules(),
-    };
+    }
+}
+
+pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
+    let rules = load_rules(host);
     // Claude Code reads `Bash(git push)` as exactly `git push`; Cursor's and
     // Gemini's rules without a wildcard are prefixes.
     let allow_match = match host {
@@ -55,14 +66,33 @@ pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
     let transparent_prefixes = crate::core::config::Config::load()
         .map(|c| c.hooks.transparent_prefixes)
         .unwrap_or_default();
-    check_command_with_rules_matching(
-        cmd,
-        &deny_rules,
-        &ask_rules,
-        &allow_rules,
-        allow_match,
-        &transparent_prefixes,
-    )
+    rules.verdict(cmd, allow_match, &transparent_prefixes)
+}
+
+impl LoadedRules {
+    fn verdict(
+        &self,
+        cmd: &str,
+        allow_match: AllowMatch,
+        prefixes: &[String],
+    ) -> PermissionVerdict {
+        let verdict = check_command_with_rules_matching(
+            cmd,
+            &self.deny,
+            &self.ask,
+            &self.allow,
+            allow_match,
+            prefixes,
+        );
+        // Even without explicit ask rules, an expansion can synthesize Ask.
+        // Keep Deny and Confirm, neither of which rewrites the original input.
+        match verdict {
+            PermissionVerdict::Allow | PermissionVerdict::Ask if self.defer_rewrite => {
+                PermissionVerdict::Default
+            }
+            _ => verdict,
+        }
+    }
 }
 
 /// Whether a deny rule matches `cmd` only once bdo looks past a wrapper or
@@ -70,12 +100,7 @@ pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
 /// The host matches its rules against the command as written, so it would
 /// not apply that rule: the hook has to say `deny` itself.
 pub fn deny_hidden_from_host(cmd: &str, host: Host) -> bool {
-    let (deny_rules, _, _) = match host {
-        Host::Claude => load_permission_rules(),
-        Host::Cursor => load_cursor_rules(),
-        Host::Gemini => load_gemini_rules(),
-    };
-    !deny_matches_as_written(cmd, &deny_rules)
+    !deny_matches_as_written(cmd, &load_rules(host).deny)
 }
 
 /// Whether a deny rule matches a segment of `cmd` as written, quoting aside.
@@ -243,12 +268,12 @@ fn rule_concerns_command(rule: &str, canon: &CanonicalSegment) -> bool {
 /// Files read (all are merged; a deny anywhere wins over an allow anywhere):
 /// 1. `$PROJECT_ROOT/.claude/settings.json`
 /// 2. `$PROJECT_ROOT/.claude/settings.local.json`
-/// 3. `~/.claude/settings.json`
-/// 4. `~/.claude/settings.local.json`
+/// 3. `settings.json` under CLAUDE_CONFIG_DIR (default: ~/.claude)
+/// 4. `settings.local.json` in the same directory
 /// 5. the administrator's `managed-settings.json`, then `managed-settings.d/*.json`
 ///
 /// With `allowManagedPermissionRulesOnly` in the managed settings, Claude Code
-/// ignores the allow rules of files 1–4, and so does bdo.
+/// ignores all three kinds of permission rules in files 1–4, and so does bdo.
 ///
 /// Missing files are skipped. A file that exists but cannot be used (malformed
 /// JSON, a FIFO or device, over 1 MiB) may hold deny or ask rules bdo cannot
@@ -256,7 +281,7 @@ fn rule_concerns_command(rule: &str, canon: &CanonicalSegment) -> bool {
 /// settings, a macOS configuration profile) and for rules given on Claude
 /// Code's command line. In the first two cases no allow or ask rule counts:
 /// bdo does not rewrite, and the host judges the command as written.
-fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
+fn load_permission_rules() -> LoadedRules {
     load_claude_rules_from(&ClaudeSources {
         settings: get_settings_paths(),
         managed_dir: claude_managed_dir(),
@@ -275,7 +300,7 @@ struct ClaudeSources {
     unread_policies: Vec<PathBuf>,
 }
 
-fn load_claude_rules_from(sources: &ClaudeSources) -> (Vec<String>, Vec<String>, Vec<String>) {
+fn load_claude_rules_from(sources: &ClaudeSources) -> LoadedRules {
     let mut deny_rules = Vec::new();
     let mut ask_rules = Vec::new();
     let mut allow_rules = Vec::new();
@@ -305,6 +330,8 @@ fn load_claude_rules_from(sources: &ClaudeSources) -> (Vec<String>, Vec<String>,
         None => Vec::new(),
     };
     if managed.iter().any(managed_rules_only) {
+        deny_rules.clear();
+        ask_rules.clear();
         allow_rules.clear();
     }
     for json in &managed {
@@ -312,15 +339,12 @@ fn load_claude_rules_from(sources: &ClaudeSources) -> (Vec<String>, Vec<String>,
     }
 
     for path in &sources.unread_policies {
-        match std::fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            _ => {
-                eprintln!(
-                    "[bdo] warning: {} holds managed policy bdo does not read; leaving the command to the host",
-                    path.display()
-                );
-                unusable = true;
-            }
+        if any_present(std::slice::from_ref(path)) {
+            eprintln!(
+                "[bdo] warning: {} holds managed policy bdo does not read; leaving the command to the host",
+                path.display()
+            );
+            unusable = true;
         }
     }
 
@@ -328,7 +352,12 @@ fn load_claude_rules_from(sources: &ClaudeSources) -> (Vec<String>, Vec<String>,
         allow_rules.clear();
         ask_rules.clear();
     }
-    (deny_rules, ask_rules, allow_rules)
+    LoadedRules {
+        deny: deny_rules,
+        ask: ask_rules,
+        allow: allow_rules,
+        defer_rewrite: unusable,
+    }
 }
 
 /// Whether a managed settings document turns on
@@ -391,22 +420,85 @@ fn claude_managed_dir() -> Option<PathBuf> {
 }
 
 /// Managed policy that Claude Code applies and bdo does not read: the cache
-/// of server-managed settings and, on macOS, configuration profiles. Windows
-/// registry policy is not checked.
+/// of server-managed settings, on macOS configuration profiles, and under
+/// WSL the Windows managed settings. Windows registry policy is not checked.
 fn claude_unread_policy_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        paths.push(home.join(CLAUDE_DIR).join("remote-settings.json"));
+    if let Ok(config) = super::init::resolve_claude_dir() {
+        paths.push(config.join("remote-settings.json"));
     }
     if cfg!(target_os = "macos") {
-        let profiles = std::path::Path::new("/Library/Managed Preferences");
-        let plist = "com.anthropic.claudecode.plist";
-        paths.push(profiles.join(plist));
-        if let Some(user) = std::env::var_os("USER").or_else(|| std::env::var_os("LOGNAME")) {
-            paths.push(profiles.join(user).join(plist));
+        paths.extend(managed_preference_plists(std::path::Path::new(
+            "/Library/Managed Preferences",
+        )));
+    }
+    if cfg!(target_os = "linux") {
+        paths.extend(windows_managed_settings(std::path::Path::new(
+            "/mnt/c/Program Files/ClaudeCode",
+        )));
+    }
+    paths
+}
+
+/// The device-level profile and a per-user profile in every subdirectory.
+/// Claude Code takes the user name from the password database; looking in
+/// every subdirectory does not depend on the environment. A directory that
+/// exists but cannot be listed is returned itself, so it counts as present.
+fn managed_preference_plists(profiles: &std::path::Path) -> Vec<PathBuf> {
+    const PLIST: &str = "com.anthropic.claudecode.plist";
+    let mut paths = vec![profiles.join(PLIST)];
+    match std::fs::read_dir(profiles) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => paths.push(profiles.to_path_buf()),
+        Ok(entries) => {
+            for entry in entries {
+                // Other domains' profiles sit beside the subdirectories.
+                match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+                    Ok((kind, path)) if kind.is_dir() || kind.is_symlink() => {
+                        paths.push(path.join(PLIST));
+                    }
+                    Ok(_) => {}
+                    Err(_) => paths.push(profiles.to_path_buf()),
+                }
+            }
         }
     }
     paths
+}
+
+/// Under WSL, Claude Code can take its managed settings from the Windows
+/// side (`wslInheritsWindowsSettings`), ahead of `/etc/claude-code`. bdo does
+/// not resolve that choice: any managed file there counts. On Linux outside
+/// WSL the directory does not exist.
+fn windows_managed_settings(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut paths = vec![dir.join("managed-settings.json")];
+    let drop_ins = dir.join("managed-settings.d");
+    match std::fs::read_dir(&drop_ins) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => paths.push(drop_ins),
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if !name.starts_with('.') && name.ends_with(".json") {
+                            paths.push(entry.path());
+                        }
+                    }
+                    Err(_) => paths.push(drop_ins.clone()),
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Whether any of `paths` exists. Anything but a confirmed absence counts.
+fn any_present(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|p| {
+        !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// Extract Bash-scoped patterns from a JSON array and append them to `target`.
@@ -436,9 +528,9 @@ fn get_settings_paths() -> Vec<PathBuf> {
         paths.push(root.join(CLAUDE_DIR).join(SETTINGS_JSON));
         paths.push(root.join(CLAUDE_DIR).join(SETTINGS_LOCAL_JSON));
     }
-    if let Some(home) = dirs::home_dir() {
-        paths.push(home.join(CLAUDE_DIR).join(SETTINGS_JSON));
-        paths.push(home.join(CLAUDE_DIR).join(SETTINGS_LOCAL_JSON));
+    if let Ok(config) = super::init::resolve_claude_dir() {
+        paths.push(config.join(SETTINGS_JSON));
+        paths.push(config.join(SETTINGS_LOCAL_JSON));
     }
 
     paths
@@ -509,7 +601,7 @@ fn global_config(dir: &str, file: &str) -> Result<Option<Value>, ()> {
     read_settings(&dirs::home_dir().ok_or(())?.join(dir).join(file))
 }
 
-fn load_cursor_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
+fn load_cursor_rules() -> LoadedRules {
     let mut deny = Vec::new();
     let mut allow = Vec::new();
     if let Some(perms) = global_config(CURSOR_DIR, "cli-config.json")
@@ -521,7 +613,12 @@ fn load_cursor_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
         append_wrapped_rules(perms.get("deny"), &["Shell("], &mut deny);
         append_wrapped_rules(perms.get("allow"), &["Shell("], &mut allow);
     }
-    (deny, Vec::new(), allow)
+    LoadedRules {
+        deny,
+        ask: Vec::new(),
+        allow,
+        defer_rewrite: false,
+    }
 }
 
 // Gemini honors project `.gemini/settings.json` when the folder is trusted.
@@ -573,7 +670,7 @@ fn gemini_settings() -> (Option<Value>, bool) {
     (global, false)
 }
 
-fn load_gemini_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
+fn load_gemini_rules() -> LoadedRules {
     let mut deny = Vec::new();
     let mut ask = Vec::new();
     let mut allow = Vec::new();
@@ -618,7 +715,12 @@ fn load_gemini_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
         allow.clear();
         ask.clear();
     }
-    (deny, ask, allow)
+    LoadedRules {
+        deny,
+        ask,
+        allow,
+        defer_rewrite: unusable,
+    }
 }
 
 fn append_gemini_rules(
@@ -654,19 +756,16 @@ fn gemini_system_dir() -> Option<PathBuf> {
 /// System settings and system defaults, at the paths Gemini CLI reads,
 /// including its environment overrides.
 fn gemini_system_files() -> Vec<PathBuf> {
-    let dir = gemini_system_dir();
-    [
-        ("GEMINI_CLI_SYSTEM_SETTINGS_PATH", "settings.json"),
-        ("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", "system-defaults.json"),
-    ]
-    .into_iter()
-    .filter_map(|(var, file)| {
+    let override_path = |var: &str| {
         std::env::var_os(var)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| dir.as_ref().map(|d| d.join(file)))
-    })
-    .collect()
+    };
+    let settings = override_path("GEMINI_CLI_SYSTEM_SETTINGS_PATH")
+        .or_else(|| gemini_system_dir().map(|d| d.join("settings.json")));
+    let defaults = override_path("GEMINI_CLI_SYSTEM_DEFAULTS_PATH")
+        .or_else(|| Some(settings.as_ref()?.parent()?.join("system-defaults.json")));
+    settings.into_iter().chain(defaults).collect()
 }
 
 /// The standard admin policy directory and, when the system settings path is
@@ -892,12 +991,12 @@ mod tests {
         }
 
         fn verdict(&self, cmd: &str) -> PermissionVerdict {
-            let (deny, ask, allow) = load_claude_rules_from(&ClaudeSources {
+            let rules = load_claude_rules_from(&ClaudeSources {
                 settings: vec![self.user.clone()],
                 managed_dir: Some(self.dir.clone()),
                 unread_policies: self.unread.clone(),
             });
-            check_command_with_rules_matching(cmd, &deny, &ask, &allow, AllowMatch::Exact, &[])
+            rules.verdict(cmd, AllowMatch::Exact, &[])
         }
     }
 
@@ -946,6 +1045,26 @@ mod tests {
     }
 
     #[test]
+    fn managed_only_ignores_local_ask_and_deny_but_keeps_managed_rules() {
+        let m = Managed::new();
+        std::fs::write(
+            &m.user,
+            r#"{"permissions":{"deny":["Bash(git status)"],"ask":["Bash(git log)"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Deny);
+        assert_eq!(m.verdict("git log"), PermissionVerdict::Ask);
+        m.write("managed-settings.json", r#"{
+            "allowManagedPermissionRulesOnly":true,
+            "permissions":{"allow":["Bash(git status)"],"ask":["Bash(git diff)"],"deny":["Bash(git push)"]}
+        }"#);
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Allow);
+        assert_eq!(m.verdict("git log"), PermissionVerdict::Default);
+        assert_eq!(m.verdict("git diff"), PermissionVerdict::Ask);
+        assert_eq!(m.verdict("git push"), PermissionVerdict::Deny);
+    }
+
+    #[test]
     fn managed_rules_only_counts_any_value_but_false() {
         for (value, user_allow_counts) in [
             ("false", true),
@@ -978,14 +1097,47 @@ mod tests {
         let mut m = Managed::new();
         m.write(
             "managed-settings.json",
-            r#"{"permissions":{"ask":["Bash(git push:*)"]}}"#,
+            r#"{"permissions":{"ask":["Bash(git push:*)"],"deny":["Bash(git status --ignored)"]}}"#,
         );
         assert_eq!(m.verdict("git push"), PermissionVerdict::Ask);
         let unread = m.dir.join("remote-settings.json");
         std::fs::write(&unread, "{}").unwrap();
         m.unread.push(unread);
+        assert_eq!(m.verdict("git status --ignored"), PermissionVerdict::Deny);
+        assert_eq!(m.verdict("git status $X"), PermissionVerdict::Default);
         assert_eq!(m.verdict("git push"), PermissionVerdict::Default);
         assert_eq!(m.verdict("git status"), PermissionVerdict::Default);
+    }
+
+    #[test]
+    fn per_user_profiles_are_found_without_the_user_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let profiles = temp.path().join("Managed Preferences");
+        assert!(!any_present(&managed_preference_plists(&profiles)));
+        std::fs::create_dir_all(profiles.join("someone")).unwrap();
+        std::fs::write(profiles.join("com.other.app.plist"), "").unwrap();
+        assert!(!any_present(&managed_preference_plists(&profiles)));
+        std::fs::write(profiles.join("someone/com.anthropic.claudecode.plist"), "").unwrap();
+        assert!(any_present(&managed_preference_plists(&profiles)));
+        std::fs::remove_file(profiles.join("someone/com.anthropic.claudecode.plist")).unwrap();
+        std::fs::write(profiles.join("com.anthropic.claudecode.plist"), "").unwrap();
+        assert!(any_present(&managed_preference_plists(&profiles)));
+    }
+
+    #[test]
+    fn windows_managed_settings_under_wsl_count() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("ClaudeCode");
+        assert!(!any_present(&windows_managed_settings(&dir)));
+        std::fs::create_dir_all(dir.join("managed-settings.d")).unwrap();
+        std::fs::write(dir.join("managed-settings.d/.hidden.json"), "{}").unwrap();
+        std::fs::write(dir.join("managed-settings.d/notes.txt"), "").unwrap();
+        assert!(!any_present(&windows_managed_settings(&dir)));
+        std::fs::write(dir.join("managed-settings.d/10-deny.json"), "{}").unwrap();
+        assert!(any_present(&windows_managed_settings(&dir)));
+        std::fs::remove_file(dir.join("managed-settings.d/10-deny.json")).unwrap();
+        std::fs::write(dir.join("managed-settings.json"), "{}").unwrap();
+        assert!(any_present(&windows_managed_settings(&dir)));
     }
 
     #[test]

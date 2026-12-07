@@ -23,16 +23,51 @@ use std::process::{Child, Stdio};
 const MAX_RESPONSE_SIZE: usize = 500;
 const TERMINAL_CAPTURE_LIMIT: usize = 16 * 1024 * 1024;
 
-/// The user's own `-s` / `--silent`, alone or in a short cluster (`-fsSL`).
+/// The user's own `-s` / `--silent`, not an attached or separate option value.
 fn user_silenced(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        a == "--silent"
-            || (a.len() > 1
-                && a.starts_with('-')
-                && !a.starts_with("--")
-                && a[1..].chars().all(|c| c.is_ascii_alphanumeric())
-                && a.contains('s'))
-    })
+    const SHORT_WITH_VALUE: &str = "AbcCdDeEFhHKmoPQrTtuUwxXyYz";
+    const LONG_WITH_VALUE: &[&str] = &[
+        "--cert", "--config", "--connect-timeout", "--connect-to", "--continue-at",
+        "--cookie", "--cookie-jar", "--data", "--data-ascii", "--data-binary", "--data-raw",
+        "--data-urlencode", "--dump-header", "--etag-compare", "--etag-save", "--form",
+        "--form-string", "--ftp-port", "--header", "--json", "--key", "--limit-rate",
+        "--max-time", "--netrc-file", "--output", "--output-dir", "--preproxy", "--proxy",
+        "--proxy-header", "--proxy-user", "--quote", "--range", "--referer", "--request",
+        "--request-target", "--resolve", "--retry", "--retry-delay", "--retry-max-time",
+        "--speed-limit", "--speed-time", "--telnet-option", "--time-cond", "--trace",
+        "--trace-ascii", "--upload-file", "--url", "--url-query", "--user", "--user-agent",
+        "--write-out",
+    ];
+
+    let mut silent = false;
+    let mut input = args.iter();
+    while let Some(arg) = input.next() {
+        match arg.as_str() {
+            "--" => break,
+            "--silent" => silent = true,
+            "--no-silent" => silent = false,
+            name if LONG_WITH_VALUE.contains(&name) => {
+                input.next();
+            }
+            _ => {
+                if let Some(short) = arg.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+                    let mut flags = short.chars();
+                    while let Some(flag) = flags.next() {
+                        if SHORT_WITH_VALUE.contains(flag) {
+                            if flags.as_str().is_empty() {
+                                input.next();
+                            }
+                            break;
+                        }
+                        if flag == 's' {
+                            silent = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    silent
 }
 
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {

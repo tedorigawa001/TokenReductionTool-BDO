@@ -1,7 +1,7 @@
 //! Arguments bdo must not drop, ignore or override (code audit, low findings).
 //!
-//! Logging fakes are the only programs on PATH; each test checks the argv
-//! they got, or that bdo ran none of them.
+//! Logging fakes are the only programs on PATH; the tests check the argv,
+//! output and exit status that survive bdo's command handling.
 #![cfg(unix)]
 
 use std::fs;
@@ -15,6 +15,9 @@ const FAKE: &str = r#"#!/bin/sh
   for a in "$@"; do printf ' [%s]' "$a"; done
   printf '\n'
 } >> "$FAKE_LOG"
+printf '%s' "${FAKE_STDOUT:-}"
+printf '%s' "${FAKE_STDERR:-}" >&2
+exit "${FAKE_EXIT:-0}"
 "#;
 
 struct Sandbox {
@@ -47,6 +50,10 @@ impl Sandbox {
     }
 
     fn bdo(&self, args: &[&str]) -> Output {
+        self.bdo_with_env(args, &[])
+    }
+
+    fn bdo_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_bdo"))
             .current_dir(&self.work)
             .args(args)
@@ -56,6 +63,10 @@ impl Sandbox {
             .env("BDO_DB_PATH", self.root.join("track.db"))
             .env("BDO_TELEMETRY_DISABLED", "1")
             .env_remove("BDO_RAW")
+            .env_remove("FAKE_STDOUT")
+            .env_remove("FAKE_STDERR")
+            .env_remove("FAKE_EXIT")
+            .envs(env.iter().copied())
             .output()
             .expect("spawn bdo")
     }
@@ -85,6 +96,12 @@ fn find_runs_native_find_for_what_its_walker_cannot_answer() {
         &[".", "-name", "*.rs", "-newer", "src/a.rs"],
         &[".", "-type", "l"],
         &["src", ".", "-name", "*.rs"],
+        &["src", "."],
+        &["./src", "./src/a.rs"],
+        &["./missing", "src"],
+        &[".", "-name", "*.rs", "-name", "*.toml"],
+        &[".", "-iname", "*.RS", "-name", "*.rs"],
+        &[".", "-type", "f", "-type", "d"],
     ] {
         let sandbox = Sandbox::new(&["find"]);
         let mut full = vec!["find"];
@@ -133,6 +150,27 @@ fn grep_z_becomes_null_data_for_rg() {
     );
 }
 
+#[test]
+fn grep_normalizes_z_in_short_option_clusters_not_in_values() {
+    for (args, expected) in [
+        (&["-iz"][..], "[-i] [--null-data]"),
+        (&["-zi"][..], "[--null-data] [-i]"),
+        (&["-oz"][..], "[-o] [--null-data]"),
+        (&["-izA2"][..], "[-i] [--null-data] [-A2]"),
+        (&["-g", "-z"][..], "[-g] [-z]"),
+        (&["-iz-no-heading"][..], "[-iz-no-heading]"),
+        (&["--", "-iz", "-r"][..], "[--] [-iz] [-r]"),
+    ] {
+        let sandbox = Sandbox::new(&["rg", "grep"]);
+        let full = [&["grep", "needle", "."][..], args].concat();
+        let _ = sandbox.bdo(&full);
+        let log = sandbox.log();
+        let argv = log.lines().next().unwrap_or_default();
+        assert!(argv.starts_with("rg "), "{argv:?}");
+        assert!(argv.ends_with(expected), "{args:?}: {argv:?}");
+    }
+}
+
 /// bdo adds -s to hide curl's progress bar. That also hid curl's errors.
 #[test]
 fn curl_keeps_its_error_messages_unless_the_user_silenced_them() {
@@ -143,6 +181,37 @@ fn curl_keeps_its_error_messages_unless_the_user_silenced_them() {
     let sandbox = Sandbox::new(&["curl"]);
     let out = sandbox.bdo(&["curl", "-s", "https://example.invalid/"]);
     sandbox.ran(&out, "curl [-s] [-s] [https://example.invalid/]");
+}
+
+#[test]
+fn curl_distinguishes_silent_flags_from_option_values_and_operands() {
+    for (args, silent) in [
+        (&["-Xs", "https://example.invalid/"][..], false),
+        (&["-X", "-s", "https://example.invalid/"][..], false),
+        (
+            &["--request", "--silent", "https://example.invalid/"][..],
+            false,
+        ),
+        (&["--", "-s"][..], false),
+        (&["-fsXPOST", "https://example.invalid/"][..], true),
+        (
+            &["-s", "--no-silent", "https://example.invalid/"][..],
+            false,
+        ),
+    ] {
+        let sandbox = Sandbox::new(&["curl"]);
+        let full = [&["curl"][..], args].concat();
+        let out = sandbox.bdo(&full);
+        let mut expected = String::from(if silent {
+            "curl [-s]"
+        } else {
+            "curl [-s] [-S]"
+        });
+        for arg in args {
+            expected.push_str(&format!(" [{arg}]"));
+        }
+        sandbox.ran(&out, &expected);
+    }
 }
 
 /// The user's --output and --query reach aws unchanged, with no
@@ -170,5 +239,33 @@ fn aws_keeps_the_users_output_format() {
             expected.push_str(&format!(" [{a}]"));
         }
         sandbox.ran(&out, &expected);
+    }
+}
+
+#[test]
+fn aws_explicit_output_or_query_preserves_the_native_streams() {
+    let json = "{\"Items\":[1,2,3,4,5,6]}\n";
+    let diagnostic = "aws diagnostic\n";
+    for (options, exit) in [(["--output", "json"], "0"), (["--query", "Items"], "7")] {
+        let sandbox = Sandbox::new(&["aws"]);
+        let args = ["aws", "ec2", "describe-instances", options[0], options[1]];
+        let out = sandbox.bdo_with_env(
+            &args,
+            &[
+                ("FAKE_STDOUT", json),
+                ("FAKE_STDERR", diagnostic),
+                ("FAKE_EXIT", exit),
+            ],
+        );
+        assert_eq!(out.status.code(), exit.parse::<i32>().ok());
+        assert_eq!(out.stdout, json.as_bytes());
+        assert_eq!(out.stderr, diagnostic.as_bytes());
+        sandbox.ran(
+            &out,
+            &format!(
+                "aws [ec2] [describe-instances] [{}] [{}]",
+                options[0], options[1]
+            ),
+        );
     }
 }

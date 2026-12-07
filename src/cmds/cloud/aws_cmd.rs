@@ -53,13 +53,16 @@ pub fn run(subcommand: &str, args: &[String], verbose: u8) -> Result<i32> {
     };
 
     // The user's own --output or --query (`--query Account --output text` in a
-    // script) asks for that exact output. The specialized handlers replace it
-    // with JSON for their filters, so these go the generic way, which keeps it.
+    // script) asks for native output. Do not inject an output format or
+    // compact JSON, and keep both streams on their original handles.
     if args
         .iter()
+        .take_while(|a| a.as_str() != "--")
         .any(|a| a == "--output" || a.starts_with("--output=") || a == "--query" || a.starts_with("--query="))
     {
-        return run_generic(subcommand, args, verbose, &full_sub);
+        let mut cmd = resolved_command("aws");
+        cmd.arg(subcommand).args(args);
+        return crate::core::runner::run_raw(cmd, "aws", &full_sub);
     }
 
     // Route to specialized handlers

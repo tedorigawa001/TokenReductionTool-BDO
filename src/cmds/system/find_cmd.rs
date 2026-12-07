@@ -108,6 +108,8 @@ fn walker_file_type(value: &str) -> bool {
 fn parse_native_find_args(args: &[String]) -> Result<Option<FindArgs>> {
     let mut parsed = FindArgs::default();
     let mut i = 0;
+    let mut seen_name = false;
+    let mut seen_type = false;
 
     // First non-flag argument is the path (standard find behavior)
     if !args[0].starts_with('-') {
@@ -117,25 +119,36 @@ fn parse_native_find_args(args: &[String]) -> Result<Option<FindArgs>> {
 
     while i < args.len() {
         match args[i].as_str() {
-            "-name" => {
-                if let Some(val) = next_arg(args, &mut i) {
-                    parsed.pattern = val;
+            name @ ("-name" | "-iname") => {
+                // The native predicates are ANDed, not overwritten.
+                if seen_name {
+                    return Ok(None);
+                }
+                let Some(value) = next_arg(args, &mut i) else {
+                    return Ok(None);
+                };
+                seen_name = true;
+                parsed.pattern = value;
+                parsed.case_insensitive = name == "-iname";
+            }
+            "-type" => {
+                if seen_type {
+                    return Ok(None);
+                }
+                seen_type = true;
+                match next_arg(args, &mut i) {
+                    Some(val) if walker_file_type(&val) => parsed.file_type = val,
+                    _ => return Ok(None),
                 }
             }
-            "-iname" => {
-                if let Some(val) = next_arg(args, &mut i) {
-                    parsed.pattern = val;
-                    parsed.case_insensitive = true;
-                }
-            }
-            "-type" => match next_arg(args, &mut i) {
-                Some(val) if walker_file_type(&val) => parsed.file_type = val,
-                _ => return Ok(None),
-            },
             "-maxdepth" => {
-                if let Some(val) = next_arg(args, &mut i) {
-                    parsed.max_depth = Some(val.parse().context("invalid -maxdepth value")?);
+                let Some(val) = next_arg(args, &mut i) else {
+                    return Ok(None);
+                };
+                if parsed.max_depth.is_some() {
+                    return Ok(None);
                 }
+                parsed.max_depth = Some(val.parse().context("invalid -maxdepth value")?);
             }
             // Accept bdo's result cap in native syntax too, so the "+N more —
             // use --max …" recovery hint works regardless of which syntax the
@@ -170,6 +183,16 @@ fn looks_like_path(arg: &str) -> bool {
 fn parse_rtk_find_args(args: &[String]) -> Result<Option<FindArgs>> {
     // A leading option is native find's (`find -L .`, `find -H dir`).
     if args[0].starts_with('-') {
+        return Ok(None);
+    }
+    // Two positional paths with no expression are valid native find syntax.
+    // Prefer it when the first operand is path-shaped or is an existing path,
+    // but keep bdo's explicit glob + path form.
+    let first = &args[0];
+    if args.get(1).is_some_and(|arg| !arg.starts_with('-'))
+        && !first.contains(['*', '?', '['])
+        && (looks_like_path(first) || Path::new(first).exists())
+    {
         return Ok(None);
     }
     let mut parsed = FindArgs::default();

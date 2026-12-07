@@ -1305,3 +1305,24 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
 - **テスト**: `tests/hook_newline_and_settings.rs`（改行 5 例、Claude の設定 3 例、Gemini のプロジェクト
   設定。3 件とも修正前に失敗）。追加の修正のテスト 5 件（リンク切れとループ、ディレクトリのリンク、
   Gemini のグローバル設定の破損、`.claude` のないワークスペース、リンク経由の HOME）も修正前に失敗。
+
+### 2026-12-07 — 管理者の設定とホストのポリシー（コード監査・低）
+
+- **問題**: フックが読むのはユーザーとプロジェクトの設定ファイルだけだった。Claude Code の managed settings、
+  Gemini のシステム設定やポリシーの TOML にある deny は見えず、ユーザーの allow（例: `Bash(git:*)`）で
+  `git push` を `bdo git push` に書き換えて許可していた。書き換えたあとのコマンドには、ホストの deny が
+  一致しない。`allowManagedPermissionRulesOnly` でホストが無視するユーザーの allow も、bdo は数えていた。
+- **修正**:
+  - Claude: `managed-settings.json` と `managed-settings.d/*.json`（名前順、隠しファイルを除く）の deny・ask・
+    allow を取り込む。`allowManagedPermissionRulesOnly` が false 以外なら、managed 以外の allow を数えない。
+    サーバー管理設定のキャッシュ（`~/.claude/remote-settings.json`）と macOS の構成プロファイルは中身を
+    読まず、あれば allow も ask も数えない（書き換えずにホストに任せる）。
+  - 読めない設定ファイルがあるときも、allow に加えて ask を数えない（ask の書き換えでも、見えない deny を
+    すり抜けるため）。
+  - Gemini: システム設定とシステムの既定値（`GEMINI_CLI_SYSTEM_SETTINGS_PATH`・`..._DEFAULTS_PATH` を含む）の
+    deny と ask を取り込む。配列のマージの仕方が文書にないので、どちらかがあれば allow は数えない。ユーザーと
+    管理者のポリシーの TOML、設定の `policyPaths`・`adminPolicyPaths` があるときも同じ。ワークスペースの
+    ポリシーは Gemini 側で無効なので見ない。
+  - コマンドラインのルール（`--disallowedTools`・`--settings`・`--admin-policy`）と Windows のレジストリは
+    見えない。README に書いた。
+- **テスト**: `permissions.rs` の単体テスト 7 件、`tests/hook_managed_settings.rs`（5 件。すべて修正前に失敗）。

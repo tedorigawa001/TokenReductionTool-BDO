@@ -91,6 +91,12 @@ Rules are loaded from all Claude Code `settings.json` files (project + global, i
 | Gemini CLI | Original input | Original input |
 | Copilot CLI / VS Code | No permission rules available to the hook | Original input; no automatic rewrite |
 
+### Policy outside the settings files
+
+- Claude Code: `managed-settings.json` and `managed-settings.d/*.json` are merged in. With `allowManagedPermissionRulesOnly`, only their allow rules count. A server-managed settings cache (`~/.claude/remote-settings.json`) or a macOS configuration profile is not read: while one exists, no allow or ask rule counts.
+- Gemini CLI: system settings and system defaults add their deny and ask lists. While either exists, or a policy TOML file (user or admin) exists, or settings name `policyPaths`/`adminPolicyPaths`, no allow rule counts, so nothing is rewritten.
+- Rules from the host's command line (`--disallowedTools`, `--settings`, `--admin-policy`) and Windows registry policy are not visible.
+
 The advisory `bdo rewrite` exit-code protocol is unchanged. Use `bdo hook claude` for Claude Code rather than the legacy shell wrapper.
 
 ### Implementation

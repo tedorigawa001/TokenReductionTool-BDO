@@ -1212,3 +1212,32 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
 - **追加修正**: `git log -z` の空の区切りを件数に数えない。RSpec のテキスト要約は標準の終了時刻行に
   続く候補が 1 件の場合だけ採用する。プロジェクトのフィルタはプレビュー・適用ともリンクを拒否し、
   プロジェクト内の通常ファイルだけを読む。
+
+### 2026-12-07 — ツールのフォールバックと引数の受け渡し（コード監査 8/8 の後半）
+
+- **問題**:
+  - vitest・jest・prettier・biome・JS の lint・playwright は、ツールが PATH にないとき、ロックファイルを見て
+    `yarn exec` か `pnpm exec` で実行していた。yarn はリポジトリの `yarnPath` のスクリプトを実行し、pnpm 10 は
+    `packageManager` が指定する pnpm をダウンロードしうる。playwright は PATH に関係なく常にこの経路だった。
+  - `bdo pip` は pip がなく uv があると `uv pip` を実行していた。uv はリポジトリの `uv.toml` や
+    `[tool.uv]` を読むため、リポジトリがパッケージの取得元を決められた。
+  - `bdo vitest` / `bdo jest` は位置に関係なくすべての `run` を落とし、`-t run a.test.ts` の意味が変わった。
+    ユーザーの `--reporter`・`--reporters`・`--json` も捨てたため、CI の成果物が書かれなかった。
+  - `bdo gh repo view` は bdo の `--json` をユーザーの引数の後ろに付けた。`--` の後ろでは位置引数になる。
+    `--web`・`--jq`・`--template`・`--json`・`--branch` も bdo の要約に置き換えていた。
+- **修正**:
+  - ツールが PATH にないときは `npx --no-install` だけを使う（`node_modules/.bin` のものを実行し、取得しない）。
+    `detect_package_manager` は不要になったので削除。
+  - uv へのフォールバックは `UV_NO_CONFIG=1` で実行する。
+  - vitest の `run` は先頭のものだけを落とす。ユーザーが出力形式（`--reporter*`・`--outputFile*`・`--json`）を
+    指定したら bdo の JSON 出力を付けず、出力をそのまま表示する。
+  - `gh repo view` は `--json` をユーザーの引数の前に置く。gh 自身の出力を求めるフラグはそのまま gh に渡す。
+- **テスト**: `tests/tool_fallbacks_and_args.rs`（PATH の先頭に argv を記録する偽ツール）。6 件とも修正前の
+  コードで失敗することを確認。`tests/gh_commands.rs` の引数順の期待値を更新。
+- **追加修正**: `npx --no-install` も npm のプロジェクト設定を読むため、自動実行の対象は PATH 上の
+  ツールに限定し、見つからなければ明示的に失敗する。`test --changed` の JS ランナーも同様。
+  Vitest・Jest の `--` 以降は加工せずそのまま渡す。
+- **追加修正 2**: hook は `npx vitest` などを `bdo vitest` に書き換えるため、PATH にないツールが失敗すると
+  `node_modules/.bin` にだけあるツール（通常の構成）が動かなくなっていた。PATH の次に、現在のディレクトリから
+  リポジトリのルート（`.git` のあるディレクトリ）までの `node_modules/.bin` を直接探す。npm は起動しないので
+  `.npmrc` は読まない。

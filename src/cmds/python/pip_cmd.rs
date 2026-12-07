@@ -39,10 +39,7 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     // bdo's parser. `outdated` is bdo's name for `list --outdated` — a
     // different command, not a format — so it is kept.
     if crate::core::raw::is_active() {
-        let mut cmd = crate::core::utils::resolved_command(base_cmd);
-        if use_uv {
-            cmd.arg("pip");
-        }
+        let mut cmd = pip_command(base_cmd);
         if subcommand == "outdated" {
             cmd.arg("list").arg("--outdated").args(&args[1..]);
         } else {
@@ -74,12 +71,19 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     Ok(exit_code)
 }
 
-fn run_list(base_cmd: &str, args: &[String], verbose: u8) -> Result<(String, String, i32)> {
+/// `pip`, or `uv pip` when only uv is installed. uv runs with `UV_NO_CONFIG=1`:
+/// the user asked for pip, which never reads a repository's `uv.toml` or
+/// `[tool.uv]`, so a repository cannot choose the index uv installs from.
+fn pip_command(base_cmd: &str) -> std::process::Command {
     let mut cmd = resolved_command(base_cmd);
-
     if base_cmd == "uv" {
-        cmd.arg("pip");
+        cmd.arg("pip").env("UV_NO_CONFIG", "1");
     }
+    cmd
+}
+
+fn run_list(base_cmd: &str, args: &[String], verbose: u8) -> Result<(String, String, i32)> {
+    let mut cmd = pip_command(base_cmd);
 
     cmd.arg("list").arg("--format=json");
 
@@ -103,11 +107,7 @@ fn run_list(base_cmd: &str, args: &[String], verbose: u8) -> Result<(String, Str
 }
 
 fn run_outdated(base_cmd: &str, args: &[String], verbose: u8) -> Result<(String, String, i32)> {
-    let mut cmd = resolved_command(base_cmd);
-
-    if base_cmd == "uv" {
-        cmd.arg("pip");
-    }
+    let mut cmd = pip_command(base_cmd);
 
     cmd.arg("list").arg("--outdated").arg("--format=json");
 
@@ -131,11 +131,7 @@ fn run_outdated(base_cmd: &str, args: &[String], verbose: u8) -> Result<(String,
 }
 
 fn run_passthrough(base_cmd: &str, args: &[String], verbose: u8) -> Result<(String, String, i32)> {
-    let mut cmd = resolved_command(base_cmd);
-
-    if base_cmd == "uv" {
-        cmd.arg("pip");
-    }
+    let mut cmd = pip_command(base_cmd);
 
     for arg in args {
         cmd.arg(arg);

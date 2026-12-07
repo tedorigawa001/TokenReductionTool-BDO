@@ -186,14 +186,22 @@ mod modules_that_exec_on_their_own {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// A dir with fake `ruff`, `black`, `npx` and `uv` that print their argv
-    /// and exit 7. PATH holds nothing else, so real JS tools and `pip` are
-    /// absent and bdo reaches its own modules (npx / uv fallbacks) rather than
-    /// routing to PATH.
+    /// A dir of fake tools that print their argv and exit 7. PATH holds
+    /// nothing else, so pip takes the uv fallback, and JS tools on PATH run
+    /// without invoking a package manager.
     fn fakebin(dir: &Path) -> std::path::PathBuf {
         let bin = dir.join("fakebin");
         fs::create_dir(&bin).unwrap();
-        for tool in ["ruff", "black", "npx", "uv"] {
+        for tool in [
+            "ruff",
+            "black",
+            "uv",
+            "vitest",
+            "jest",
+            "prisma",
+            "playwright",
+            "eslint",
+        ] {
             let p = bin.join(tool);
             // `black` also prints a line its bdo filter compresses, so a
             // filtered run is distinguishable from a raw one.
@@ -354,25 +362,16 @@ mod modules_that_exec_on_their_own {
     }
 
     #[test]
-    fn raw_js_tools_keep_non_watch_and_drop_json_reporters() {
+    fn raw_js_tools_receive_the_native_arguments_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let bin = fakebin(dir.path());
         for (args, expected) in [
-            (
-                &["--raw", "vitest"][..],
-                "npx ARGV:--no-install -- vitest run",
-            ),
-            (
-                &["--raw", "jest"][..],
-                "npx ARGV:--no-install -- jest --no-watch",
-            ),
-            (
-                &["--raw", "prisma", "generate"][..],
-                "npx ARGV:--no-install -- prisma generate",
-            ),
+            (&["--raw", "vitest", "run"][..], "vitest ARGV:run"),
+            (&["--raw", "jest", "--no-watch"][..], "jest ARGV:--no-watch"),
+            (&["--raw", "prisma", "generate"][..], "prisma ARGV:generate"),
             (
                 &["--raw", "playwright", "test", "--reporter=line"][..],
-                "npx ARGV:--no-install -- playwright test --reporter=line",
+                "playwright ARGV:test --reporter=line",
             ),
         ] {
             let out = run(dir.path(), &bin, args);
@@ -423,6 +422,6 @@ mod modules_that_exec_on_their_own {
             &bin,
             &["lint", "eslint", "-f", "stylish", "src"],
         );
-        assert_eq!(argv_seen(&bin, "npx"), "--no-install -- eslint -f json src");
+        assert_eq!(argv_seen(&bin, "eslint"), "-f json src");
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::core::runner;
 use crate::core::stream::{BlockHandler, BlockStreamFilter};
-use crate::core::utils::{resolved_command, tool_exists, truncate};
+use crate::core::utils::{js_tool_command, truncate};
 use anyhow::Result;
 use lazy_static::lazy_static;
 use regex::Regex;
@@ -14,21 +14,14 @@ lazy_static! {
 }
 
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
-    let tsc_exists = tool_exists("tsc");
-
-    let mut cmd = if tsc_exists {
-        resolved_command("tsc")
-    } else {
-        crate::core::utils::npx_installed("tsc")
-    };
+    let mut cmd = js_tool_command("tsc")?;
 
     for arg in args {
         cmd.arg(arg);
     }
 
     if verbose > 0 {
-        let tool = if tsc_exists { "tsc" } else { "npx tsc" };
-        eprintln!("Running: {} {}", tool, args.join(" "));
+        eprintln!("Running: tsc {}", args.join(" "));
     }
 
     runner::run_streamed(

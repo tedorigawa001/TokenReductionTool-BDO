@@ -136,10 +136,13 @@ pub fn run_err_argv(program: &str, args: &[String], display: &str, verbose: u8) 
 /// quoting to get right or wrong. `display` is the human-readable form shown
 /// in logs/headers only — it is never parsed or executed.
 pub fn run_test_argv(program: &str, args: &[String], display: &str, verbose: u8) -> Result<i32> {
+    run_test_command(build_argv_command(program, args), display, verbose)
+}
+
+pub(crate) fn run_test_command(cmd: std::process::Command, display: &str, verbose: u8) -> Result<i32> {
     if verbose > 0 {
         eprintln!("Running tests: {}", display);
     }
-    let cmd = build_argv_command(program, args);
     let display_owned = display.to_string();
     crate::core::runner::run_filtered(
         cmd,

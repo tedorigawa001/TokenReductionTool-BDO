@@ -358,26 +358,6 @@ pub fn count_tokens(text: &str) -> usize {
     text.split_whitespace().count()
 }
 
-/// Detect the package manager used in the current directory.
-/// Returns "pnpm", "yarn", or "npm" based on lockfile presence.
-///
-/// # Examples
-/// ```no_run
-/// use rtk::utils::detect_package_manager;
-/// let pm = detect_package_manager();
-/// // Returns "pnpm" if pnpm-lock.yaml exists, "yarn" if yarn.lock, else "npm"
-/// ```
-#[allow(dead_code)]
-pub fn detect_package_manager() -> &'static str {
-    if std::path::Path::new("pnpm-lock.yaml").exists() {
-        "pnpm"
-    } else if std::path::Path::new("yarn.lock").exists() {
-        "yarn"
-    } else {
-        "npm"
-    }
-}
-
 /// A command string for the platform shell: `sh -c` or `cmd /C`.
 pub fn shell_command(command: &str) -> Command {
     let (shell, flag) = if cfg!(windows) {
@@ -390,37 +370,42 @@ pub fn shell_command(command: &str) -> Command {
     c
 }
 
-/// `npx` limited to what is already installed. Without `--no-install`, npx
-/// downloads and runs a package of that name when the tool is missing (it
-/// assumes yes when stdin is not a terminal), and a repository's `.npmrc`
-/// chooses the registry.
-pub fn npx_installed(tool: &str) -> Command {
-    let mut c = resolved_command("npx");
-    c.arg("--no-install").arg("--").arg(tool);
-    c
+/// A JS tool from PATH, otherwise from the project's `node_modules/.bin`.
+///
+/// No package manager runs: `npx`, `yarn exec` and `pnpm exec` read a
+/// repository's `.npmrc`, `yarnPath` or `packageManager`, which can run other
+/// code or download a package. The hook rewrites `npx vitest` to
+/// `bdo vitest`, and such tools usually live only in `node_modules/.bin`, so
+/// that directory is searched directly, as npx would.
+pub fn js_tool_command(tool: &str) -> Result<Command> {
+    if let Ok(path) = resolve_binary(tool) {
+        return Ok(Command::new(path));
+    }
+    let cwd = std::env::current_dir().context("Failed to read the current directory")?;
+    match project_bin(tool, &cwd) {
+        Some(path) => Ok(Command::new(path)),
+        None => anyhow::bail!(
+            "'{tool}' was not found on PATH or in node_modules/.bin; install it in the project or globally"
+        ),
+    }
 }
 
-/// Build a Command using the detected package manager's exec mechanism.
-/// Returns a Command ready to have tool-specific args appended.
-pub fn package_manager_exec(tool: &str) -> Command {
-    if tool_exists(tool) {
-        resolved_command(tool)
-    } else {
-        let pm = detect_package_manager();
-        match pm {
-            "pnpm" => {
-                let mut c = resolved_command("pnpm");
-                c.arg("exec").arg("--").arg(tool);
-                c
+/// `node_modules/.bin/<tool>` in `start` or the nearest ancestor that has it,
+/// searching no higher than the repository root (the first directory with a
+/// `.git`). PATHEXT applies on Windows, where npm writes `tool.cmd` shims.
+fn project_bin(tool: &str, start: &Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        let bin = dir.join("node_modules").join(".bin");
+        if bin.is_dir() {
+            if let Ok(path) = which::which_in(tool, Some(&bin), dir) {
+                return Some(path);
             }
-            "yarn" => {
-                let mut c = resolved_command("yarn");
-                c.arg("exec").arg("--").arg(tool);
-                c
-            }
-            _ => npx_installed(tool),
+        }
+        if dir.join(".git").exists() {
+            break;
         }
     }
+    None
 }
 
 /// Resolve a binary name to its full path, honoring PATHEXT on Windows.
@@ -681,14 +666,6 @@ mod tests {
         assert_eq!(format_cpt(-0.000001), "$0.00/MTok"); // negative
         assert_eq!(format_cpt(f64::INFINITY), "$0.00/MTok"); // infinite
         assert_eq!(format_cpt(f64::NAN), "$0.00/MTok"); // NaN
-    }
-
-    #[test]
-    fn test_detect_package_manager_default() {
-        // In the test environment (rtk repo), there's no JS lockfile
-        // so it should default to "npm"
-        let pm = detect_package_manager();
-        assert!(["pnpm", "yarn", "npm"].contains(&pm));
     }
 
     #[test]

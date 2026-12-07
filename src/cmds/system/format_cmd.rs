@@ -4,7 +4,7 @@ use crate::core::stream::exec_capture;
 use crate::core::bounded_read::{read_text, Links};
 use crate::core::tracking;
 use crate::core::truncate::CAP_WARNINGS;
-use crate::core::utils::{package_manager_exec, resolved_command};
+use crate::core::utils::{js_tool_command, resolved_command};
 use crate::prettier_cmd;
 use crate::ruff_cmd;
 use anyhow::{Context, Result};
@@ -75,9 +75,8 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
 
     // Build command based on formatter
     let mut cmd = match formatter.as_str() {
-        "prettier" => package_manager_exec("prettier"),
+        "prettier" | "biome" => js_tool_command(formatter.as_str())?,
         "black" | "ruff" => resolved_command(formatter.as_str()),
-        "biome" => package_manager_exec("biome"),
         _ => resolved_command(formatter.as_str()),
     };
 

@@ -603,7 +603,10 @@ fn repo_view_keeps_the_identity_and_the_counts() {
     ] {
         assert!(s.contains(wanted), "{wanted}: {s}");
     }
-    assert_eq!(env.received()[..3], ["repo", "view", "o/r"]);
+    // bdo's --json comes before the user's arguments, so a `--` among them
+    // cannot make it positional.
+    assert_eq!(env.received()[..3], ["repo", "view", "--json"]);
+    assert_eq!(env.received().last().map(String::as_str), Some("o/r"));
 }
 
 #[test]

@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
-use crate::core::utils::{package_manager_exec, strip_ansi};
+use crate::core::utils::{js_tool_command, strip_ansi};
 use crate::parser::{
     emit_degradation_warning, emit_passthrough_warning, extract_json_object, truncate_passthrough,
     FormatMode, OutputParser, ParseResult, TestFailure, TestResult, TokenFormatter,
@@ -205,19 +205,34 @@ fn extract_failures_regex(output: &str) -> Vec<TestFailure> {
     failures
 }
 
+/// A reporter, output file or JSON flag the user chose. bdo's own JSON
+/// reporter would replace or clash with it.
+fn sets_own_output(arg: &str) -> bool {
+    arg == "--json"
+        || arg.starts_with("--json=")
+        || arg.starts_with("--reporter")
+        || arg.starts_with("--outputFile")
+}
+
 pub fn run_test(command: &Commands, args: &[String], verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
     // Raw mode keeps the non-watch flag (watch mode would never return) and
     // drops only the JSON reporter, which exists for bdo's parser.
     let raw = crate::core::raw::is_active();
+    // The user's own reporter or output file (a CI artifact, say) is kept,
+    // and bdo then shows the output as is instead of adding its JSON reporter.
+    let boundary = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let (options, operands) = args.split_at(boundary);
+    let user_output = options.iter().any(|a| sets_own_output(a));
+    let passthrough = raw || user_output;
 
     let (framework, mut cmd) = match command {
         Commands::Vitest { .. } => {
             let framework = "vitest";
-            let mut cmd = package_manager_exec(framework);
+            let mut cmd = js_tool_command(framework)?;
             // Force non-watch mode
             cmd.arg("run");
-            if !raw {
+            if !passthrough {
                 // Enable JSON structured output
                 cmd.arg("--reporter=json");
             }
@@ -225,10 +240,10 @@ pub fn run_test(command: &Commands, args: &[String], verbose: u8) -> Result<i32>
         }
         Commands::Jest { .. } => {
             let framework = "jest";
-            let mut cmd = package_manager_exec(framework);
+            let mut cmd = js_tool_command(framework)?;
             // Force non-watch mode
             cmd.arg("--no-watch");
-            if !raw {
+            if !passthrough {
                 // Enable JSON structured output
                 cmd.arg("--json");
             }
@@ -237,15 +252,23 @@ pub fn run_test(command: &Commands, args: &[String], verbose: u8) -> Result<i32>
         _ => unreachable!(),
     };
 
-    for arg in args {
-        let ours_to_replace = !raw && (arg.starts_with("--json") || arg.starts_with("--reporter"));
-        if arg == "run" || arg.starts_with("--watch") || ours_to_replace {
+    for (i, arg) in options.iter().enumerate() {
+        // bdo already runs `vitest run`, so only a leading `run` is the
+        // subcommand; elsewhere it is a value, as in `-t run`.
+        let leading_run = i == 0 && framework == "vitest" && arg == "run";
+        let option = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        if leading_run || matches!(option, "--watch" | "--watchAll" | "--watch-all") {
             continue;
         }
         cmd.arg(arg);
     }
+    // Preserve the delimiter and the user's operands without interpretation.
+    cmd.args(operands);
 
-    if raw {
+    if passthrough {
+        if user_output && !raw {
+            eprintln!("[bdo] {framework} reporter set by the arguments; output shown unfiltered");
+        }
         return crate::core::runner::run_raw(cmd, framework, &args.join(" "));
     }
 

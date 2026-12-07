@@ -23,10 +23,27 @@ use std::process::{Child, Stdio};
 const MAX_RESPONSE_SIZE: usize = 500;
 const TERMINAL_CAPTURE_LIMIT: usize = 16 * 1024 * 1024;
 
+/// The user's own `-s` / `--silent`, alone or in a short cluster (`-fsSL`).
+fn user_silenced(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "--silent"
+            || (a.len() > 1
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a[1..].chars().all(|c| c.is_ascii_alphanumeric())
+                && a.contains('s'))
+    })
+}
+
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
     let mut cmd = resolved_command("curl");
     cmd.arg("-s"); // Silent mode (no progress bar)
+    // -s also hides curl's own error messages ("Could not resolve host").
+    // -S brings them back, unless the user asked for -s themselves.
+    if !user_silenced(args) {
+        cmd.arg("-S");
+    }
 
     for arg in args {
         cmd.arg(arg);

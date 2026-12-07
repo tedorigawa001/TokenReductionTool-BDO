@@ -1241,3 +1241,21 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   `node_modules/.bin` にだけあるツール（通常の構成）が動かなくなっていた。PATH の次に、現在のディレクトリから
   リポジトリのルート（`.git` のあるディレクトリ）までの `node_modules/.bin` を直接探す。npm は起動しないので
   `.npmrc` は読まない。
+
+### 2026-12-07 — コマンド引数の無視と上書き（コード監査・低）
+
+- **問題**:
+  - `bdo find` は `-name`・`-iname`・`-type`・`-maxdepth` 以外の述語やオプション（`-user`、`-L`、`-xdev` など）を
+    無視し、全ファイルを返していた。`-newer` や `-not` はエラーで止まっていた。
+  - `bdo grep … -z` は rg に `-z` を渡していた。grep では NUL 区切りの入力、rg では圧縮ファイルの検索になる。
+  - `bdo curl` は常に `-s` を付けるため、curl 自身のエラーメッセージも消えていた。
+  - `bdo aws` は `--output=text` を認識せず `--output json` を足していた。専用ハンドラーはユーザーの
+    `--output` を外して JSON にしていた（`--query Account --output text` が JSON になる）。
+- **修正**:
+  - find は自前の走査で答えられない引数なら本物の find を実行する。`-exec`・`-delete`・`-fprint` などの
+    アクションは従来どおり拒否。
+  - grep の `-z` は rg の `--null-data` に変換し、出力はそのまま表示。
+  - curl はユーザーが `-s` を指定していなければ `-S` を足す。
+  - aws はユーザーの `--output`・`--query` があれば汎用経路で実行し、そのまま渡す。
+- **テスト**: `tests/low_command_args.rs`（PATH は argv を記録する偽ツールだけ）。5 件のうち 4 件が修正前の
+  コードで失敗。残る 1 件は find のアクション拒否と自前走査の回帰テスト。

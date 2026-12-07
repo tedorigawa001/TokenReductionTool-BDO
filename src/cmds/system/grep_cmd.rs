@@ -239,6 +239,12 @@ fn build_rg_args(
         if arg == "-r" || arg == "--recursive" {
             continue;
         }
+        // grep -z reads NUL-terminated lines; rg -z means --search-zip, which
+        // starts decompressors on compressed files instead.
+        if arg == "-z" {
+            args.push("--null-data".to_string());
+            continue;
+        }
         args.push(arg.clone());
     }
 
@@ -281,6 +287,8 @@ fn has_format_flag(extra_args: &[String]) -> bool {
                 | "--no-filename"
                 | "-Z"
                 | "--null"
+                | "-z"
+                | "--null-data"
         )
     })
 }

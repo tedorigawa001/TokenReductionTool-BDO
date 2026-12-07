@@ -52,6 +52,16 @@ pub fn run(subcommand: &str, args: &[String], verbose: u8) -> Result<i32> {
         format!("{} {}", subcommand, args.join(" "))
     };
 
+    // The user's own --output or --query (`--query Account --output text` in a
+    // script) asks for that exact output. The specialized handlers replace it
+    // with JSON for their filters, so these go the generic way, which keeps it.
+    if args
+        .iter()
+        .any(|a| a == "--output" || a.starts_with("--output=") || a == "--query" || a.starts_with("--query="))
+    {
+        return run_generic(subcommand, args, verbose, &full_sub);
+    }
+
     // Route to specialized handlers
     match subcommand {
         "sts" if !args.is_empty() && args[0] == "get-caller-identity" => run_aws_filtered(
@@ -233,7 +243,7 @@ fn run_generic(subcommand: &str, args: &[String], verbose: u8, full_sub: &str) -
 
     let mut has_output_flag = false;
     for arg in args {
-        if arg == "--output" {
+        if arg == "--output" || arg.starts_with("--output=") {
             has_output_flag = true;
         }
         cmd.arg(arg);

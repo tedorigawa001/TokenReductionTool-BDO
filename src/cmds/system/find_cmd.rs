@@ -62,31 +62,33 @@ fn has_native_find_flags(args: &[String]) -> bool {
         .any(|a| a == "-name" || a == "-type" || a == "-maxdepth" || a == "-iname")
 }
 
-/// Native find flags that Bushido cannot handle correctly.
-/// These involve compound predicates, actions, or semantics we don't support.
-const UNSUPPORTED_FIND_FLAGS: &[&str] = &[
-    "-not", "!", "-or", "-o", "-and", "-a", "-exec", "-execdir", "-delete", "-print0", "-newer",
-    "-perm", "-size", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-empty", "-link",
-    "-regex", "-iregex",
+/// Find actions: they run a program, delete, or write a file. bdo refuses
+/// them rather than hand them to the native find it otherwise falls back to.
+const FIND_ACTIONS: &[&str] = &[
+    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
 ];
 
-fn has_unsupported_find_flags(args: &[String]) -> bool {
-    args.iter()
-        .any(|a| UNSUPPORTED_FIND_FLAGS.contains(&a.as_str()))
+fn has_find_action(args: &[String]) -> bool {
+    args.iter().any(|a| FIND_ACTIONS.contains(&a.as_str()))
 }
 
 /// Parse arguments from raw args vec, supporting both native find and Bushido syntax.
 ///
 /// Native find syntax: `find . -name "*.rs" -type f -maxdepth 3`
 /// Bushido syntax: `find *.rs [path] [-m max] [-t type]`
-fn parse_find_args(args: &[String]) -> Result<FindArgs> {
+///
+/// `None` means bdo's own walker cannot give find's answer: any other
+/// predicate or option (`-user`, `-L`, `-newer`, `-not`, …), more than one
+/// starting point, or a `-type` other than `f` or `d`. Native find runs then,
+/// rather than a listing that silently ignores part of the command.
+fn parse_find_args(args: &[String]) -> Result<Option<FindArgs>> {
     if args.is_empty() {
-        return Ok(FindArgs::default());
+        return Ok(Some(FindArgs::default()));
     }
 
-    if has_unsupported_find_flags(args) {
+    if has_find_action(args) {
         anyhow::bail!(
-            "bdo find does not support compound predicates or actions (e.g. -not, -exec). Use `find` directly."
+            "bdo find does not run find actions (-exec, -delete, -fprint, …). Use `find` directly."
         );
     }
 
@@ -97,10 +99,17 @@ fn parse_find_args(args: &[String]) -> Result<FindArgs> {
     }
 }
 
+/// `-type` values bdo's walker can answer.
+fn walker_file_type(value: &str) -> bool {
+    matches!(value, "f" | "d")
+}
+
 /// Parse native find syntax: `find [path] -name "*.rs" -type f -maxdepth 3`
-fn parse_native_find_args(args: &[String]) -> Result<FindArgs> {
+fn parse_native_find_args(args: &[String]) -> Result<Option<FindArgs>> {
     let mut parsed = FindArgs::default();
     let mut i = 0;
+    let mut seen_name = false;
+    let mut seen_type = false;
 
     // First non-flag argument is the path (standard find behavior)
     if !args[0].starts_with('-') {
@@ -110,26 +119,36 @@ fn parse_native_find_args(args: &[String]) -> Result<FindArgs> {
 
     while i < args.len() {
         match args[i].as_str() {
-            "-name" => {
-                if let Some(val) = next_arg(args, &mut i) {
-                    parsed.pattern = val;
+            name @ ("-name" | "-iname") => {
+                // The native predicates are ANDed, not overwritten.
+                if seen_name {
+                    return Ok(None);
                 }
-            }
-            "-iname" => {
-                if let Some(val) = next_arg(args, &mut i) {
-                    parsed.pattern = val;
-                    parsed.case_insensitive = true;
-                }
+                let Some(value) = next_arg(args, &mut i) else {
+                    return Ok(None);
+                };
+                seen_name = true;
+                parsed.pattern = value;
+                parsed.case_insensitive = name == "-iname";
             }
             "-type" => {
-                if let Some(val) = next_arg(args, &mut i) {
-                    parsed.file_type = val;
+                if seen_type {
+                    return Ok(None);
+                }
+                seen_type = true;
+                match next_arg(args, &mut i) {
+                    Some(val) if walker_file_type(&val) => parsed.file_type = val,
+                    _ => return Ok(None),
                 }
             }
             "-maxdepth" => {
-                if let Some(val) = next_arg(args, &mut i) {
-                    parsed.max_depth = Some(val.parse().context("invalid -maxdepth value")?);
+                let Some(val) = next_arg(args, &mut i) else {
+                    return Ok(None);
+                };
+                if parsed.max_depth.is_some() {
+                    return Ok(None);
                 }
+                parsed.max_depth = Some(val.parse().context("invalid -maxdepth value")?);
             }
             // Accept bdo's result cap in native syntax too, so the "+N more —
             // use --max …" recovery hint works regardless of which syntax the
@@ -142,15 +161,13 @@ fn parse_native_find_args(args: &[String]) -> Result<FindArgs> {
             "--all" => {
                 parsed.max_results = usize::MAX;
             }
-            flag if flag.starts_with('-') => {
-                eprintln!("bdo find: unknown flag '{}', ignored", flag);
-            }
-            _ => {}
+            // Any other predicate or option, or a second starting point.
+            _ => return Ok(None),
         }
         i += 1;
     }
 
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 /// Parse Bushido syntax: `find <pattern> [path] [-m max] [-t type]`
@@ -163,7 +180,21 @@ fn looks_like_path(arg: &str) -> bool {
         && !arg.contains(['*', '?', '['])
 }
 
-fn parse_rtk_find_args(args: &[String]) -> Result<FindArgs> {
+fn parse_rtk_find_args(args: &[String]) -> Result<Option<FindArgs>> {
+    // A leading option is native find's (`find -L .`, `find -H dir`).
+    if args[0].starts_with('-') {
+        return Ok(None);
+    }
+    // Two positional paths with no expression are valid native find syntax.
+    // Prefer it when the first operand is path-shaped or is an existing path,
+    // but keep bdo's explicit glob + path form.
+    let first = &args[0];
+    if args.get(1).is_some_and(|arg| !arg.starts_with('-'))
+        && !first.contains(['*', '?', '['])
+        && (looks_like_path(first) || Path::new(first).exists())
+    {
+        return Ok(None);
+    }
     let mut parsed = FindArgs::default();
     let mut i = 0;
 
@@ -193,22 +224,31 @@ fn parse_rtk_find_args(args: &[String]) -> Result<FindArgs> {
             "--all" => {
                 parsed.max_results = usize::MAX;
             }
-            "-t" | "--file-type" => {
-                if let Some(val) = next_arg(args, &mut i) {
-                    parsed.file_type = val;
-                }
-            }
-            _ => {}
+            "-t" | "--file-type" => match next_arg(args, &mut i) {
+                Some(val) if walker_file_type(&val) => parsed.file_type = val,
+                _ => return Ok(None),
+            },
+            // A native find option or predicate (`find . -user root`,
+            // `find -L .`), or a third positional.
+            _ => return Ok(None),
         }
         i += 1;
     }
 
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
-/// Entry point from main.rs — parses raw args then delegates to run().
-pub fn run_from_args(args: &[String], verbose: u8) -> Result<()> {
-    let parsed = parse_find_args(args)?;
+/// Entry point from main.rs — parses raw args then delegates to run(), or
+/// runs native find when bdo's walker cannot answer the command. Returns the
+/// exit code.
+pub fn run_from_args(args: &[String], verbose: u8) -> Result<i32> {
+    let Some(parsed) = parse_find_args(args)? else {
+        if verbose > 0 {
+            eprintln!("bdo find: arguments need native find; running it unfiltered");
+        }
+        let os_args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        return crate::core::runner::run_passthrough("find", &os_args, verbose);
+    };
     run(
         &parsed.pattern,
         &parsed.path,
@@ -217,7 +257,8 @@ pub fn run_from_args(args: &[String], verbose: u8) -> Result<()> {
         &parsed.file_type,
         parsed.case_insensitive,
         verbose,
-    )
+    )?;
+    Ok(0)
 }
 
 pub fn run(
@@ -482,7 +523,7 @@ mod tests {
 
     #[test]
     fn parse_native_find_name() {
-        let parsed = parse_find_args(&args(&[".", "-name", "*.rs"])).unwrap();
+        let parsed = parse_find_args(&args(&[".", "-name", "*.rs"])).unwrap().unwrap();
         assert_eq!(parsed.pattern, "*.rs");
         assert_eq!(parsed.path, ".");
         assert_eq!(parsed.file_type, "f");
@@ -491,7 +532,7 @@ mod tests {
 
     #[test]
     fn parse_native_find_name_and_type() {
-        let parsed = parse_find_args(&args(&["src", "-name", "*.rs", "-type", "f"])).unwrap();
+        let parsed = parse_find_args(&args(&["src", "-name", "*.rs", "-type", "f"])).unwrap().unwrap();
         assert_eq!(parsed.pattern, "*.rs");
         assert_eq!(parsed.path, "src");
         assert_eq!(parsed.file_type, "f");
@@ -499,14 +540,14 @@ mod tests {
 
     #[test]
     fn parse_native_find_type_d() {
-        let parsed = parse_find_args(&args(&[".", "-type", "d"])).unwrap();
+        let parsed = parse_find_args(&args(&[".", "-type", "d"])).unwrap().unwrap();
         assert_eq!(parsed.pattern, "*");
         assert_eq!(parsed.file_type, "d");
     }
 
     #[test]
     fn parse_native_find_maxdepth() {
-        let parsed = parse_find_args(&args(&[".", "-name", "*.toml", "-maxdepth", "2"])).unwrap();
+        let parsed = parse_find_args(&args(&[".", "-name", "*.toml", "-maxdepth", "2"])).unwrap().unwrap();
         assert_eq!(parsed.pattern, "*.toml");
         assert_eq!(parsed.max_depth, Some(2));
         assert_eq!(parsed.max_results, 50); // max_results unchanged by -maxdepth
@@ -516,39 +557,39 @@ mod tests {
     // too, so the "+N more — use --all" recovery hint is actionable either way.
     #[test]
     fn parse_native_find_all_lifts_cap() {
-        let parsed = parse_find_args(&args(&[".", "-name", "*.rs", "--all"])).unwrap();
+        let parsed = parse_find_args(&args(&[".", "-name", "*.rs", "--all"])).unwrap().unwrap();
         assert_eq!(parsed.max_results, usize::MAX);
     }
 
     #[test]
     fn parse_native_find_max_flag() {
-        let parsed = parse_find_args(&args(&[".", "-name", "*.rs", "--max", "7"])).unwrap();
+        let parsed = parse_find_args(&args(&[".", "-name", "*.rs", "--max", "7"])).unwrap().unwrap();
         assert_eq!(parsed.max_results, 7);
     }
 
     #[test]
     fn parse_rtk_find_all_lifts_cap() {
-        let parsed = parse_find_args(&args(&["*.rs", "--all"])).unwrap();
+        let parsed = parse_find_args(&args(&["*.rs", "--all"])).unwrap().unwrap();
         assert_eq!(parsed.max_results, usize::MAX);
     }
 
     #[test]
     fn parse_native_find_iname() {
-        let parsed = parse_find_args(&args(&[".", "-iname", "Makefile"])).unwrap();
+        let parsed = parse_find_args(&args(&[".", "-iname", "Makefile"])).unwrap().unwrap();
         assert_eq!(parsed.pattern, "Makefile");
         assert!(parsed.case_insensitive);
     }
 
     #[test]
     fn parse_native_find_name_is_case_sensitive() {
-        let parsed = parse_find_args(&args(&[".", "-name", "*.rs"])).unwrap();
+        let parsed = parse_find_args(&args(&[".", "-name", "*.rs"])).unwrap().unwrap();
         assert!(!parsed.case_insensitive);
     }
 
     #[test]
     fn parse_native_find_no_path() {
         // `find -name "*.rs"` without explicit path defaults to "."
-        let parsed = parse_find_args(&args(&["-name", "*.rs"])).unwrap();
+        let parsed = parse_find_args(&args(&["-name", "*.rs"])).unwrap().unwrap();
         assert_eq!(parsed.pattern, "*.rs");
         assert_eq!(parsed.path, ".");
     }
@@ -556,38 +597,54 @@ mod tests {
     // --- parse_find_args: unsupported flags ---
 
     #[test]
-    fn parse_native_find_rejects_not() {
-        let result = parse_find_args(&args(&[".", "-name", "*.rs", "-not", "-name", "*_test.rs"]));
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("compound predicates"));
+    fn predicates_the_walker_cannot_answer_go_to_native_find() {
+        for a in [
+            &[".", "-name", "*.rs", "-not", "-name", "*_test.rs"][..],
+            &[".", "-user", "root"],
+            &["-L", ".", "-name", "*.rs"],
+            &[".", "-name", "*.rs", "-xdev"],
+            &[".", "-type", "l"],
+            &["src", "tests", "-name", "*.rs"],
+            &["*.rs", "src", "-newer", "x"],
+            &["*.rs", "-t", "l"],
+            &["-L", "."],
+            &[".", "-user", "root"],
+        ] {
+            assert!(parse_find_args(&args(a)).unwrap().is_none(), "{a:?}");
+        }
     }
 
     #[test]
-    fn parse_native_find_rejects_exec() {
-        let result = parse_find_args(&args(&[".", "-name", "*.tmp", "-exec", "rm", "{}", ";"]));
-        assert!(result.is_err());
+    fn find_actions_are_refused() {
+        for a in [
+            &[".", "-name", "*.tmp", "-exec", "rm", "{}", ";"][..],
+            &[".", "-delete"],
+            &[".", "-fprint", "out"],
+            &[".", "-ok", "rm", "{}", ";"],
+        ] {
+            assert!(parse_find_args(&args(a)).is_err(), "{a:?}");
+        }
     }
 
     // --- parse_find_args: Bushido syntax ---
 
     #[test]
     fn parse_rtk_syntax_pattern_only() {
-        let parsed = parse_find_args(&args(&["*.rs"])).unwrap();
+        let parsed = parse_find_args(&args(&["*.rs"])).unwrap().unwrap();
         assert_eq!(parsed.pattern, "*.rs");
         assert_eq!(parsed.path, ".");
     }
 
     #[test]
     fn parse_rtk_syntax_pattern_and_path() {
-        let parsed = parse_find_args(&args(&["*.rs", "src"])).unwrap();
+        let parsed = parse_find_args(&args(&["*.rs", "src"])).unwrap().unwrap();
         assert_eq!(parsed.pattern, "*.rs");
         assert_eq!(parsed.path, "src");
     }
 
     #[test]
     fn parse_rtk_syntax_with_flags() {
-        let parsed = parse_find_args(&args(&["*.rs", "src", "-m", "10", "-t", "d"])).unwrap();
+        let parsed = parse_find_args(&args(&["*.rs", "src", "-m", "10", "-t", "d"])).unwrap().unwrap();
         assert_eq!(parsed.pattern, "*.rs");
         assert_eq!(parsed.path, "src");
         assert_eq!(parsed.max_results, 10);
@@ -596,7 +653,7 @@ mod tests {
 
     #[test]
     fn parse_empty_args() {
-        let parsed = parse_find_args(&args(&[])).unwrap();
+        let parsed = parse_find_args(&args(&[])).unwrap().unwrap();
         assert_eq!(parsed.pattern, "*");
         assert_eq!(parsed.path, ".");
     }

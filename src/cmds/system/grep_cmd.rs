@@ -41,6 +41,7 @@ pub fn run(
 
     // Fix: convert BRE alternation \| → | for rg (which uses PCRE-style regex)
     let rg_pattern = pattern.replace(r"\|", "|");
+    let rg_extra_args = normalize_rg_options(extra_args);
 
     // `bdo --raw grep` only reaches this module when no `grep` is on PATH —
     // otherwise raw mode runs grep itself (native Windows shells are the
@@ -50,13 +51,13 @@ pub fn run(
     // --context-only, --all) have nothing left to do and are ignored.
     if crate::core::raw::is_active() {
         let mut rg_cmd = resolved_command("rg");
-        let args = build_rg_args(&rg_pattern, path, file_type, extra_args, false);
+        let args = build_rg_args(&rg_pattern, path, file_type, &rg_extra_args, false);
         rg_cmd.args(&args);
         return crate::core::runner::run_raw(rg_cmd, "grep", &args.join(" "));
     }
 
     let mut rg_cmd = resolved_command("rg");
-    rg_cmd.args(build_rg_args(&rg_pattern, path, file_type, extra_args, true));
+    rg_cmd.args(build_rg_args(&rg_pattern, path, file_type, &rg_extra_args, true));
 
     let result = exec_capture(&mut rg_cmd)
         .or_else(|_| {
@@ -72,7 +73,7 @@ pub fn run(
         .context("grep/rg failed")?;
 
     // Passthrough output flags that produce output that is already small.
-    if is_passthrough(extra_args) {
+    if is_passthrough(&rg_extra_args) {
         print!("{}", result.stdout);
         if !result.stderr.is_empty() {
             eprint!("{}", result.stderr.trim());
@@ -234,15 +235,77 @@ fn build_rg_args(
         args.push(ft.to_string());
     }
 
-    for arg in extra_args {
-        // Fix: skip grep-ism -r flag (rg is recursive by default; rg -r means --replace)
+    args.extend_from_slice(extra_args);
+
+    args
+}
+
+/// Translate grep options whose letter means something else in rg:
+/// - `-z` is NUL-delimited records in grep, `--search-zip` in rg;
+/// - `-r` is recursion in grep (rg's default), `--replace <text>` in rg;
+/// - `-R` is recursion that follows links in grep, `--follow` in rg.
+///
+/// Clusters are split only when they hold one of these; attached and
+/// separate option values, and operands after `--`, are left alone.
+fn normalize_rg_options(extra_args: &[String]) -> Vec<String> {
+    const SHORT_SWITCHES: &str = "0abcFHhiIlLnNopPqrRSsUuVvwxzZ";
+    const SHORT_WITH_VALUE: &str = "ABCDdEefgGjmMTt";
+    const LONG_WITH_VALUE: &[&str] = &[
+        "--after-context", "--before-context", "--context", "--regexp", "--file",
+        "--glob", "--iglob", "--type", "--type-not", "--type-add", "--type-clear",
+        "--encoding", "--max-count", "--max-columns", "--max-depth", "--max-filesize",
+        "--threads", "--replace", "--colors", "--color", "--label", "--include",
+        "--exclude", "--exclude-from", "--exclude-dir", "--binary-files",
+        "--devices", "--directories",
+    ];
+    let mut result = Vec::with_capacity(extra_args.len());
+    let mut input = extra_args.iter();
+    while let Some(arg) = input.next() {
+        if arg == "--" {
+            result.push(arg.clone());
+            result.extend(input.cloned());
+            break;
+        }
+        // rg is recursive by default; its own `-r` means replacement.
         if arg == "-r" || arg == "--recursive" {
             continue;
         }
-        args.push(arg.clone());
+        if arg == "--dereference-recursive" {
+            result.push("--follow".to_string());
+            continue;
+        }
+        let mut takes_value = LONG_WITH_VALUE.contains(&arg.as_str());
+        if let Some(short) = arg.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            let boundary = short.find(|c| !SHORT_SWITCHES.contains(c)).unwrap_or(short.len());
+            let (switches, tail) = short.split_at(boundary);
+            let value_option = tail.starts_with(|c| SHORT_WITH_VALUE.contains(c));
+            takes_value = tail.len() == 1 && value_option;
+            // An unrecognized suffix is not a new option. In particular, a
+            // dash in a malformed cluster must not become a long flag.
+            let translated = switches.contains(['z', 'r', 'R']);
+            if translated && (tail.is_empty() || value_option) {
+                for flag in switches.chars() {
+                    match flag {
+                        'z' => result.push("--null-data".to_string()),
+                        'r' => {}
+                        'R' => result.push("--follow".to_string()),
+                        _ => result.push(format!("-{flag}")),
+                    }
+                }
+                if !tail.is_empty() {
+                    result.push(format!("-{tail}"));
+                }
+            } else {
+                result.push(arg.clone());
+            }
+        } else {
+            result.push(arg.clone());
+        }
+        if takes_value {
+            result.extend(input.next().cloned());
+        }
     }
-
-    args
+    result
 }
 
 fn parse_match_line(line: &str) -> Option<(String, usize, &str)> {
@@ -267,7 +330,7 @@ fn parse_match_line(line: &str) -> Option<(String, usize, &str)> {
 }
 
 fn has_format_flag(extra_args: &[String]) -> bool {
-    extra_args.iter().any(|arg| {
+    extra_args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| {
         matches!(
             arg.as_str(),
             "-c" | "--count"
@@ -281,6 +344,7 @@ fn has_format_flag(extra_args: &[String]) -> bool {
                 | "--no-filename"
                 | "-Z"
                 | "--null"
+                | "--null-data"
         )
     })
 }
@@ -502,9 +566,8 @@ mod tests {
     // Fix: -r flag (grep recursive) is stripped from extra_args (rg is recursive by default)
     #[test]
     fn test_recursive_flag_stripped() {
-        let args = build_rg_args("needle", ".", None, &["-r".to_string(), "-i".to_string()], true);
-        assert!(!args.contains(&"-r".to_string()));
-        assert!(args.contains(&"-i".to_string()));
+        let args = ["-r", "-i", "-g", "-r", "--recursive", "--", "-r"].map(str::to_owned);
+        assert_eq!(normalize_rg_options(&args), ["-i", "-g", "-r", "--", "-r"]);
     }
 
     #[test]

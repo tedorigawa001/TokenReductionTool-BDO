@@ -119,7 +119,7 @@ gh attestation verify "$(brew --cache bushido)" --repo tedorigawa001/TokenReduct
 ### Verify Installation
 
 ```bash
-bdo --version   # Should show "bdo 0.51.8"
+bdo --version   # Should show "bdo 0.51.9"
 bdo gain        # Should show token savings stats
 ```
 

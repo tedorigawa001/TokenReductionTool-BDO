@@ -15,7 +15,7 @@ use std::process::{Command, Output};
 
 const FAKE: &str = r#"#!/bin/sh
 {
-  printf '%s' "$(basename "$0")"
+  printf '%s' "${0##*/}"
   for a in "$@"; do printf ' [%s]' "$a"; done
   printf ' UV_NO_CONFIG=%s\n' "${UV_NO_CONFIG:-}"
 } >> "$FAKE_LOG"
@@ -58,10 +58,13 @@ impl Sandbox {
     }
 
     fn bdo_in(&self, dir: &Path, args: &[&str]) -> Output {
+        // PATH holds only the fakes: a CI runner's /usr/bin has pip, node and
+        // more, which would hide the missing-tool paths these tests check.
+        // The fakes use only shell builtins.
         Command::new(env!("CARGO_BIN_EXE_bdo"))
             .current_dir(dir)
             .args(args)
-            .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
+            .env("PATH", &self.bin)
             .env("HOME", &self.root)
             .env("FAKE_LOG", self.log_path())
             .env("BDO_DB_PATH", self.root.join("track.db"))
@@ -111,11 +114,7 @@ fn install_local(dir: &Path, tool: &str) {
     let bin = dir.join("node_modules").join(".bin");
     fs::create_dir_all(&bin).unwrap();
     let path = bin.join(tool);
-    fs::write(
-        &path,
-        FAKE.replace(r#""$(basename "$0")""#, r#""local:$(basename "$0")""#),
-    )
-    .unwrap();
+    fs::write(&path, FAKE.replace(r#""${0##*/}""#, r#""local:${0##*/}""#)).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 

@@ -246,24 +246,24 @@ fn rule_concerns_command(rule: &str, canon: &CanonicalSegment) -> bool {
 /// 3. `~/.claude/settings.json`
 /// 4. `~/.claude/settings.local.json`
 ///
-/// Missing files and malformed JSON are silently skipped.
+/// Missing files are skipped. A file that exists but cannot be used (malformed
+/// JSON, a FIFO or device, over 1 MiB) may hold deny or ask rules bdo cannot
+/// see, so then no allow rule counts: the verdict is never `Allow`, and the
+/// hook defers to the host, which applies its own settings.
 fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut deny_rules = Vec::new();
     let mut ask_rules = Vec::new();
     let mut allow_rules = Vec::new();
+    let mut unusable = false;
 
     for path in get_settings_paths() {
-        // Linked settings are a normal setup; FIFOs, devices and oversized
-        // files are skipped like malformed ones.
-        let Some(content) = read_text(&path, Links::Follow) else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_str::<Value>(&content) else {
-            eprintln!(
-                "[bdo] warning: failed to parse permissions from {}",
-                path.display()
-            );
-            continue;
+        let json = match read_settings(&path) {
+            Ok(Some(json)) => json,
+            Ok(None) => continue,
+            Err(()) => {
+                unusable = true;
+                continue;
+            }
         };
         let Some(permissions) = json.get("permissions") else {
             continue;
@@ -274,6 +274,9 @@ fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
         append_bash_rules(permissions.get("allow"), &mut allow_rules);
     }
 
+    if unusable {
+        allow_rules.clear();
+    }
     (deny_rules, ask_rules, allow_rules)
 }
 
@@ -312,18 +315,43 @@ fn get_settings_paths() -> Vec<PathBuf> {
     paths
 }
 
-fn read_json(path: &std::path::Path) -> Option<Value> {
-    let content = read_text(path, Links::Follow)?;
-    match serde_json::from_str::<Value>(&content) {
-        Ok(v) => Some(v),
-        Err(_) => {
-            eprintln!(
-                "[bdo] warning: failed to parse permissions from {}",
-                path.display()
-            );
-            None
+// Only a confirmed absence can be ignored. Check the link itself so a
+// dangling link is still a configured file, then follow valid links as usual.
+fn read_settings(path: &std::path::Path) -> Result<Option<Value>, ()> {
+    let unreadable = || {
+        eprintln!(
+            "[bdo] warning: cannot read permissions from {}",
+            path.display()
+        )
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling .claude or .gemini directory link also yields ENOENT.
+            let dir = path.parent().ok_or_else(unreadable)?;
+            match std::fs::symlink_metadata(dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Ok(meta) if meta.is_dir() || (meta.is_symlink() && dir.is_dir()) => {
+                    return Ok(None)
+                }
+                _ => {
+                    unreadable();
+                    return Err(());
+                }
+            }
         }
+        Err(_) => {
+            unreadable();
+            return Err(());
+        }
+        Ok(_) => {}
     }
+    let content = read_text(path, Links::Follow).ok_or_else(unreadable)?;
+    serde_json::from_str(&content).map(Some).map_err(|_| {
+        eprintln!(
+            "[bdo] warning: failed to parse permissions from {}",
+            path.display()
+        );
+    })
 }
 
 fn append_wrapped_rules(rules_value: Option<&Value>, prefixes: &[&str], target: &mut Vec<String>) {
@@ -348,14 +376,16 @@ fn append_wrapped_rules(rules_value: Option<&Value>, prefixes: &[&str], target: 
 // Global config only. Bushido auto-allows only the globally-trusted subset; anything
 // else defers to the host, which applies its own project config and folder-trust.
 // This keeps Bushido's allow set a subset of the host's — never more permissive.
-fn global_config(dir: &str, file: &str) -> Option<Value> {
-    read_json(&dirs::home_dir()?.join(dir).join(file))
+fn global_config(dir: &str, file: &str) -> Result<Option<Value>, ()> {
+    read_settings(&dirs::home_dir().ok_or(())?.join(dir).join(file))
 }
 
 fn load_cursor_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut deny = Vec::new();
     let mut allow = Vec::new();
     if let Some(perms) = global_config(CURSOR_DIR, "cli-config.json")
+        .ok()
+        .flatten()
         .as_ref()
         .and_then(|j| j.get("permissions"))
     {
@@ -369,8 +399,13 @@ fn load_cursor_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
 // folderTrust is off by default (folder trusted); when on, a folder is trusted
 // only via GEMINI_CLI_TRUST_WORKSPACE here (dialog-only trust is treated as
 // untrusted → global, which is safe: never more permissive than the host).
-fn gemini_settings() -> Option<Value> {
-    let global = global_config(GEMINI_DIR, SETTINGS_JSON);
+///
+/// The second value disables allows if settings or folder trust are uncertain.
+fn gemini_settings() -> (Option<Value>, bool) {
+    let Ok(global) = global_config(GEMINI_DIR, SETTINGS_JSON) else {
+        // Unknown folder trust must not enable project permissions.
+        return (None, true);
+    };
     let trusted = std::env::var("GEMINI_CLI_TRUST_WORKSPACE").as_deref() == Ok("true")
         || !global
             .as_ref()
@@ -379,14 +414,34 @@ fn gemini_settings() -> Option<Value> {
                     .and_then(Value::as_bool)
             })
             .unwrap_or(false);
-    if trusted {
-        if let Some(root) = find_project_root() {
-            if let Some(v) = read_json(&root.join(GEMINI_DIR).join(SETTINGS_JSON)) {
-                return Some(v);
-            }
+    if !trusted {
+        return (global, false);
+    }
+    // Gemini workspaces need neither .claude nor Git. Do not mistake the
+    // user's global settings for project settings or cross a repository root.
+    let Ok(cwd) = std::env::current_dir() else {
+        return (global, true);
+    };
+    // `cwd` is a resolved path; HOME may name the home directory through a link.
+    let home = dirs::home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+    for dir in cwd.ancestors() {
+        if Some(dir) == home.as_deref() || dir.parent().is_none() {
+            break;
+        }
+        let repo_root = match dir.join(".git").try_exists() {
+            Ok(found) => found,
+            Err(_) => return (global, true),
+        };
+        match read_settings(&dir.join(GEMINI_DIR).join(SETTINGS_JSON)) {
+            // An ancestor outside a known workspace may restrict access,
+            // but must not grant new permissions on its own.
+            Ok(Some(v)) => return (Some(v), dir != cwd && !repo_root),
+            Err(()) => return (global, true),
+            Ok(None) if repo_root => break,
+            Ok(None) => {}
         }
     }
-    global
+    (global, false)
 }
 
 fn load_gemini_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -394,7 +449,7 @@ fn load_gemini_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut ask = Vec::new();
     let mut allow = Vec::new();
     let shells = ["run_shell_command(", "ShellTool("];
-    let settings = gemini_settings();
+    let (settings, unusable) = gemini_settings();
     // The hook's rewrite puts `BDO_AGENT=gemini bdo` in front of the command, which
     // the host's blocklist would no longer match, so bdo has to apply it itself.
     append_wrapped_rules(
@@ -406,6 +461,9 @@ fn load_gemini_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
         append_wrapped_rules(tools.get("exclude"), &shells, &mut deny);
         append_wrapped_rules(tools.get("allowed"), &shells, &mut allow);
         append_wrapped_rules(tools.get("confirmationRequired"), &shells, &mut ask);
+    }
+    if unusable {
+        allow.clear();
     }
     (deny, ask, allow)
 }

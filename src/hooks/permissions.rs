@@ -246,16 +246,28 @@ fn rule_concerns_command(rule: &str, canon: &CanonicalSegment) -> bool {
 /// 3. `~/.claude/settings.json`
 /// 4. `~/.claude/settings.local.json`
 ///
-/// Missing files and malformed JSON are silently skipped.
+/// Missing files are skipped. A file that exists but cannot be used (malformed
+/// JSON, a FIFO or device, over 1 MiB) may hold deny or ask rules bdo cannot
+/// see, so then no allow rule counts: the verdict is never `Allow`, and the
+/// hook defers to the host, which applies its own settings.
 fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut deny_rules = Vec::new();
     let mut ask_rules = Vec::new();
     let mut allow_rules = Vec::new();
+    let mut unusable = false;
 
     for path in get_settings_paths() {
+        if !path.exists() {
+            continue;
+        }
         // Linked settings are a normal setup; FIFOs, devices and oversized
-        // files are skipped like malformed ones.
+        // files cannot be read.
         let Some(content) = read_text(&path, Links::Follow) else {
+            eprintln!(
+                "[bdo] warning: cannot read permissions from {}",
+                path.display()
+            );
+            unusable = true;
             continue;
         };
         let Ok(json) = serde_json::from_str::<Value>(&content) else {
@@ -263,6 +275,7 @@ fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
                 "[bdo] warning: failed to parse permissions from {}",
                 path.display()
             );
+            unusable = true;
             continue;
         };
         let Some(permissions) = json.get("permissions") else {
@@ -274,6 +287,9 @@ fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
         append_bash_rules(permissions.get("allow"), &mut allow_rules);
     }
 
+    if unusable {
+        allow_rules.clear();
+    }
     (deny_rules, ask_rules, allow_rules)
 }
 
@@ -369,7 +385,10 @@ fn load_cursor_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
 // folderTrust is off by default (folder trusted); when on, a folder is trusted
 // only via GEMINI_CLI_TRUST_WORKSPACE here (dialog-only trust is treated as
 // untrusted → global, which is safe: never more permissive than the host).
-fn gemini_settings() -> Option<Value> {
+///
+/// The second value is true when the project file exists but cannot be used:
+/// it may exclude what the global file allows, so no allow rule counts then.
+fn gemini_settings() -> (Option<Value>, bool) {
     let global = global_config(GEMINI_DIR, SETTINGS_JSON);
     let trusted = std::env::var("GEMINI_CLI_TRUST_WORKSPACE").as_deref() == Ok("true")
         || !global
@@ -381,12 +400,16 @@ fn gemini_settings() -> Option<Value> {
             .unwrap_or(false);
     if trusted {
         if let Some(root) = find_project_root() {
-            if let Some(v) = read_json(&root.join(GEMINI_DIR).join(SETTINGS_JSON)) {
-                return Some(v);
+            let project = root.join(GEMINI_DIR).join(SETTINGS_JSON);
+            if let Some(v) = read_json(&project) {
+                return (Some(v), false);
+            }
+            if project.exists() {
+                return (global, true);
             }
         }
     }
-    global
+    (global, false)
 }
 
 fn load_gemini_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -394,7 +417,7 @@ fn load_gemini_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut ask = Vec::new();
     let mut allow = Vec::new();
     let shells = ["run_shell_command(", "ShellTool("];
-    let settings = gemini_settings();
+    let (settings, unusable) = gemini_settings();
     // The hook's rewrite puts `BDO_AGENT=gemini bdo` in front of the command, which
     // the host's blocklist would no longer match, so bdo has to apply it itself.
     append_wrapped_rules(
@@ -406,6 +429,9 @@ fn load_gemini_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
         append_wrapped_rules(tools.get("exclude"), &shells, &mut deny);
         append_wrapped_rules(tools.get("allowed"), &shells, &mut allow);
         append_wrapped_rules(tools.get("confirmationRequired"), &shells, &mut ask);
+    }
+    if unusable {
+        allow.clear();
     }
     (deny, ask, allow)
 }

@@ -324,12 +324,14 @@ lazy_static! {
     // invocations like `head -3 a b c` fail to match so the segment is passed through
     // to the native `head`/`tail` binary — which already handles multi-file with
     // `==> name <==` banners that `rtk read --max-lines` cannot reproduce.
-    static ref HEAD_N: Regex = Regex::new(r"^head\s+-(\d+)\s+(\S+)$").unwrap();
-    static ref HEAD_LINES: Regex = Regex::new(r"^head\s+--lines=(\d+)\s+(\S+)$").unwrap();
-    static ref TAIL_N: Regex = Regex::new(r"^tail\s+-(\d+)\s+(\S+)$").unwrap();
-    static ref TAIL_N_SPACE: Regex = Regex::new(r"^tail\s+-n\s+(\d+)\s+(\S+)$").unwrap();
-    static ref TAIL_LINES_EQ: Regex = Regex::new(r"^tail\s+--lines=(\d+)\s+(\S+)$").unwrap();
-    static ref TAIL_LINES_SPACE: Regex = Regex::new(r"^tail\s+--lines\s+(\d+)\s+(\S+)$").unwrap();
+    // `[ \t]+`, not `\s+`: a newline ends the command in the shell, so
+    // `tail -n<NL>5 x` runs `tail -n` and then a program named `5`.
+    static ref HEAD_N: Regex = Regex::new(r"^head[ \t]+-(\d+)[ \t]+([^\s]+)$").unwrap();
+    static ref HEAD_LINES: Regex = Regex::new(r"^head[ \t]+--lines=(\d+)[ \t]+([^\s]+)$").unwrap();
+    static ref TAIL_N: Regex = Regex::new(r"^tail[ \t]+-(\d+)[ \t]+([^\s]+)$").unwrap();
+    static ref TAIL_N_SPACE: Regex = Regex::new(r"^tail[ \t]+-n[ \t]+(\d+)[ \t]+([^\s]+)$").unwrap();
+    static ref TAIL_LINES_EQ: Regex = Regex::new(r"^tail[ \t]+--lines=(\d+)[ \t]+([^\s]+)$").unwrap();
+    static ref TAIL_LINES_SPACE: Regex = Regex::new(r"^tail[ \t]+--lines[ \t]+(\d+)[ \t]+([^\s]+)$").unwrap();
 }
 
 const GOLANGCI_GLOBAL_OPT_WITH_VALUE: &[&str] = &[

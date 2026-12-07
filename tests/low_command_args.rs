@@ -160,6 +160,12 @@ fn grep_normalizes_z_in_short_option_clusters_not_in_values() {
         (&["-g", "-z"][..], "[-g] [-z]"),
         (&["-iz-no-heading"][..], "[-iz-no-heading]"),
         (&["--", "-iz", "-r"][..], "[--] [-iz] [-r]"),
+        // grep's -r is recursion; rg would read it as --replace <text>.
+        (&["-rn"][..], "[.] [-n]"),
+        (&["-rz"][..], "[.] [--null-data]"),
+        (&["-zr"][..], "[.] [--null-data]"),
+        (&["-Rn"][..], "[.] [--follow] [-n]"),
+        (&["-rA2"][..], "[.] [-A2]"),
     ] {
         let sandbox = Sandbox::new(&["rg", "grep"]);
         let full = [&["grep", "needle", "."][..], args].concat();

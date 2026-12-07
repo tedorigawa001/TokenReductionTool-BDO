@@ -240,12 +240,16 @@ fn build_rg_args(
     args
 }
 
-/// In grep, -z means NUL-delimited records, not ripgrep's --search-zip.
-/// Split clusters only when they contain a real -z; leave attached and
-/// separate option values, as well as operands after --, alone.
+/// Translate grep options whose letter means something else in rg:
+/// - `-z` is NUL-delimited records in grep, `--search-zip` in rg;
+/// - `-r` is recursion in grep (rg's default), `--replace <text>` in rg;
+/// - `-R` is recursion that follows links in grep, `--follow` in rg.
+///
+/// Clusters are split only when they hold one of these; attached and
+/// separate option values, and operands after `--`, are left alone.
 fn normalize_rg_options(extra_args: &[String]) -> Vec<String> {
-    const SHORT_SWITCHES: &str = "0abcFHhiIlLnNopPqRSsUuVvwxzZ";
-    const SHORT_WITH_VALUE: &str = "ABCDdEefgGjmMTrt";
+    const SHORT_SWITCHES: &str = "0abcFHhiIlLnNopPqrRSsUuVvwxzZ";
+    const SHORT_WITH_VALUE: &str = "ABCDdEefgGjmMTt";
     const LONG_WITH_VALUE: &[&str] = &[
         "--after-context", "--before-context", "--context", "--regexp", "--file",
         "--glob", "--iglob", "--type", "--type-not", "--type-add", "--type-clear",
@@ -266,6 +270,10 @@ fn normalize_rg_options(extra_args: &[String]) -> Vec<String> {
         if arg == "-r" || arg == "--recursive" {
             continue;
         }
+        if arg == "--dereference-recursive" {
+            result.push("--follow".to_string());
+            continue;
+        }
         let mut takes_value = LONG_WITH_VALUE.contains(&arg.as_str());
         if let Some(short) = arg.strip_prefix('-').filter(|s| !s.starts_with('-')) {
             let boundary = short.find(|c| !SHORT_SWITCHES.contains(c)).unwrap_or(short.len());
@@ -274,12 +282,14 @@ fn normalize_rg_options(extra_args: &[String]) -> Vec<String> {
             takes_value = tail.len() == 1 && value_option;
             // An unrecognized suffix is not a new option. In particular, a
             // dash in a malformed cluster must not become a long flag.
-            if switches.contains('z') && (tail.is_empty() || value_option) {
+            let translated = switches.contains(['z', 'r', 'R']);
+            if translated && (tail.is_empty() || value_option) {
                 for flag in switches.chars() {
-                    if flag == 'z' {
-                        result.push("--null-data".to_string());
-                    } else {
-                        result.push(format!("-{flag}"));
+                    match flag {
+                        'z' => result.push("--null-data".to_string()),
+                        'r' => {}
+                        'R' => result.push("--follow".to_string()),
+                        _ => result.push(format!("-{flag}")),
                     }
                 }
                 if !tail.is_empty() {

@@ -4,7 +4,7 @@
 
 ## Specifics
 
-- `utils::js_tool_command()` resolves JS tools on PATH. It fails if the executable is missing rather than starting a package manager or automatically searching the project.
+- `utils::js_tool_command()` resolves JS tools on PATH, then in `node_modules/.bin` from the current directory up to the repository root. It never starts a package manager (`npx`, `yarn exec`, `pnpm exec`), and fails if the executable is in neither place.
 - `lint_cmd.rs` is a cross-ecosystem router: detects Python projects and delegates to `mypy_cmd` or `ruff_cmd`
 - `vitest_cmd.rs` uses the `parser/` module for structured output parsing
 - `playwright_cmd.rs` uses the `parser/` module for test result extraction

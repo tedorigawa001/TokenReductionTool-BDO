@@ -102,8 +102,7 @@ Key functions available to all command modules:
 | `strip_ansi(text)` | Remove ANSI escape/color codes |
 | `resolved_command(name)` | Find command in PATH, returns `Command` |
 | `tool_exists(name)` | Check if a CLI tool is available |
-| `detect_package_manager()` | Detect pnpm/yarn/npm from lockfiles |
-| `js_tool_command(tool)` | Resolve a JS tool on PATH without invoking a package manager |
+| `js_tool_command(tool)` | Resolve a JS tool on PATH, then in `node_modules/.bin`, without invoking a package manager |
 | `ruby_exec(tool)` | Run an explicit Ruby invocation; never infer Bundler from a Gemfile |
 | `count_tokens(text)` | Estimate tokens: `ceil(chars / 4.0)` |
 

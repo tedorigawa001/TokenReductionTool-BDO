@@ -370,10 +370,42 @@ pub fn shell_command(command: &str) -> Command {
     c
 }
 
-/// Execute an explicitly selected JS tool from PATH without passing through
-/// a package manager or automatically searching project-local binaries.
+/// A JS tool from PATH, otherwise from the project's `node_modules/.bin`.
+///
+/// No package manager runs: `npx`, `yarn exec` and `pnpm exec` read a
+/// repository's `.npmrc`, `yarnPath` or `packageManager`, which can run other
+/// code or download a package. The hook rewrites `npx vitest` to
+/// `bdo vitest`, and such tools usually live only in `node_modules/.bin`, so
+/// that directory is searched directly, as npx would.
 pub fn js_tool_command(tool: &str) -> Result<Command> {
-    resolve_binary(tool).map(Command::new)
+    if let Ok(path) = resolve_binary(tool) {
+        return Ok(Command::new(path));
+    }
+    let cwd = std::env::current_dir().context("Failed to read the current directory")?;
+    match project_bin(tool, &cwd) {
+        Some(path) => Ok(Command::new(path)),
+        None => anyhow::bail!(
+            "'{tool}' was not found on PATH or in node_modules/.bin; install it in the project or globally"
+        ),
+    }
+}
+
+/// `node_modules/.bin/<tool>` in `start` or the nearest ancestor that has it,
+/// searching no higher than the repository root (the first directory with a
+/// `.git`). PATHEXT applies on Windows, where npm writes `tool.cmd` shims.
+fn project_bin(tool: &str, start: &Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        let bin = dir.join("node_modules").join(".bin");
+        if bin.is_dir() {
+            if let Ok(path) = which::which_in(tool, Some(&bin), dir) {
+                return Some(path);
+            }
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    None
 }
 
 /// Resolve a binary name to its full path, honoring PATHEXT on Windows.

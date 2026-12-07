@@ -10,7 +10,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const FAKE: &str = r#"#!/bin/sh
@@ -54,8 +54,12 @@ impl Sandbox {
     }
 
     fn bdo(&self, args: &[&str]) -> Output {
+        self.bdo_in(&self.work, args)
+    }
+
+    fn bdo_in(&self, dir: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_bdo"))
-            .current_dir(&self.work)
+            .current_dir(dir)
             .args(args)
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
             .env("HOME", &self.root)
@@ -97,7 +101,66 @@ fn assert_not_ran(sandbox: &Sandbox, tool: &str) {
 fn lockfile_repo(lockfile: &str, pm: &str) -> Sandbox {
     let sandbox = Sandbox::new(&[pm, "npx"]);
     sandbox.file(lockfile, "");
+    // The search for node_modules/.bin stops at the repository root.
+    fs::create_dir(sandbox.work.join(".git")).unwrap();
     sandbox
+}
+
+/// A tool installed only in `dir/node_modules/.bin`. It logs as `local:<name>`.
+fn install_local(dir: &Path, tool: &str) {
+    let bin = dir.join("node_modules").join(".bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = bin.join(tool);
+    fs::write(
+        &path,
+        FAKE.replace(r#""$(basename "$0")""#, r#""local:$(basename "$0")""#),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The hook rewrites `npx vitest` to `bdo vitest`. A tool that lives only in
+/// the project's node_modules/.bin must still run, from the project root or a
+/// package below it, and without npx, yarn or pnpm.
+#[test]
+fn project_local_tool_runs_without_a_package_manager() {
+    let cases: [(&[&str], &str); 10] = [
+        (&["vitest", "run"], "vitest"),
+        (&["jest"], "jest"),
+        (&["prettier", "--check", "."], "prettier"),
+        (&["playwright", "test"], "playwright"),
+        (&["lint", "eslint", "src"], "eslint"),
+        (&["format", "biome", "--check", "."], "biome"),
+        (&["next", "build"], "next"),
+        (&["tsc"], "tsc"),
+        (&["prisma", "generate"], "prisma"),
+        (&["--raw", "vitest", "run"], "vitest"),
+    ];
+    for (args, tool) in cases {
+        let sandbox = lockfile_repo("yarn.lock", "yarn");
+        install_local(&sandbox.work, tool);
+        let package = sandbox.work.join("packages").join("app");
+        fs::create_dir_all(&package).unwrap();
+        for dir in [sandbox.work.clone(), package] {
+            let out = sandbox.bdo_in(&dir, args);
+            assert_ran(&sandbox, &out, &format!("local:{tool} "));
+        }
+        assert_not_ran(&sandbox, "yarn");
+        assert_not_ran(&sandbox, "npx");
+    }
+}
+
+#[test]
+fn node_modules_above_the_repository_root_is_not_used() {
+    let sandbox = lockfile_repo("yarn.lock", "yarn");
+    install_local(&sandbox.root, "vitest");
+    let out = sandbox.bdo(&["vitest", "run"]);
+    assert!(!out.status.success());
+    assert!(
+        sandbox.log().is_empty(),
+        "nothing may run:\n{}",
+        sandbox.log()
+    );
 }
 
 #[test]

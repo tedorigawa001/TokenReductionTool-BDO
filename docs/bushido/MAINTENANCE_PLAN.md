@@ -1237,3 +1237,7 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
 - **追加修正**: `npx --no-install` も npm のプロジェクト設定を読むため、自動実行の対象は PATH 上の
   ツールに限定し、見つからなければ明示的に失敗する。`test --changed` の JS ランナーも同様。
   Vitest・Jest の `--` 以降は加工せずそのまま渡す。
+- **追加修正 2**: hook は `npx vitest` などを `bdo vitest` に書き換えるため、PATH にないツールが失敗すると
+  `node_modules/.bin` にだけあるツール（通常の構成）が動かなくなっていた。PATH の次に、現在のディレクトリから
+  リポジトリのルート（`.git` のあるディレクトリ）までの `node_modules/.bin` を直接探す。npm は起動しないので
+  `.npmrc` は読まない。

@@ -2,7 +2,7 @@
 
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
-use crate::core::utils::{npx_installed, strip_ansi};
+use crate::core::utils::{js_tool_command, strip_ansi};
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
@@ -244,10 +244,8 @@ fn extract_failures_regex(output: &str) -> Vec<TestFailure> {
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
-    // Skip `which playwright`: it can find pyenv shims or other non-Node
-    // binaries. `npx --no-install` finds the project's own copy and never
-    // goes through `yarn exec` or `pnpm exec` (see `package_manager_exec`).
-    let mut cmd = npx_installed("playwright");
+    let mut cmd = js_tool_command("playwright")
+        .context("The Node.js Playwright executable must be on PATH")?;
 
     // Raw mode: the JSON reporter exists only for bdo's parser, so run the
     // user's arguments exactly as given.

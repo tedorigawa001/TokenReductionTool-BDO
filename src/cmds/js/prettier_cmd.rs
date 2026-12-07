@@ -2,11 +2,11 @@
 
 use crate::core::runner::{self, RunOptions};
 use crate::core::truncate::CAP_WARNINGS;
-use crate::core::utils::package_manager_exec;
+use crate::core::utils::js_tool_command;
 use anyhow::Result;
 
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
-    let mut cmd = package_manager_exec("prettier");
+    let mut cmd = js_tool_command("prettier")?;
 
     for arg in args {
         cmd.arg(arg);

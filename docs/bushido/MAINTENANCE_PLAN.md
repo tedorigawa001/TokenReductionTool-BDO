@@ -1234,3 +1234,6 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   - `gh repo view` は `--json` をユーザーの引数の前に置く。gh 自身の出力を求めるフラグはそのまま gh に渡す。
 - **テスト**: `tests/tool_fallbacks_and_args.rs`（PATH の先頭に argv を記録する偽ツール）。6 件とも修正前の
   コードで失敗することを確認。`tests/gh_commands.rs` の引数順の期待値を更新。
+- **追加修正**: `npx --no-install` も npm のプロジェクト設定を読むため、自動実行の対象は PATH 上の
+  ツールに限定し、見つからなければ明示的に失敗する。`test --changed` の JS ランナーも同様。
+  Vitest・Jest の `--` 以降は加工せずそのまま渡す。

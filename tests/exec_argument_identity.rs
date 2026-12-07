@@ -7,9 +7,8 @@
 //! - When mypy is not installed, the `python3 -m mypy` fallback must not put
 //!   the working directory on the module path: a repository's `mypy.py`
 //!   would run instead.
-//! - When tsc, next or prisma is not installed, the npx fallback must not
-//!   download a package of that name; `npx --no-install` runs only what is
-//!   already installed. `bdo test --changed` builds its npx command the same way.
+//! - JS tools run directly from PATH, including with `bdo test --changed`.
+//!   Missing tools do not start a package manager.
 //!
 //! Unix only: the stand-in tools are shell scripts.
 #![cfg(unix)]
@@ -146,7 +145,7 @@ fn the_mypy_fallback_does_not_import_from_the_working_directory() {
 }
 
 #[test]
-fn npx_fallbacks_never_install_a_package() {
+fn missing_js_tools_do_not_invoke_npx() {
     let fixture = Fixture::new();
     fixture.recorder("npx");
     for (args, tool) in [
@@ -154,13 +153,13 @@ fn npx_fallbacks_never_install_a_package() {
         (vec!["next", "build"], "next"),
         (vec!["prisma", "generate"], "prisma"),
     ] {
-        fixture.bdo(&args);
-        let argv = fixture.argv();
-        assert_eq!(
-            argv.get(..3),
-            Some(&["--no-install".to_string(), "--".into(), tool.into()][..]),
-            "{args:?}: {argv:?}"
+        let out = fixture.bdo(&args);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(tool),
+            "{out:?}"
         );
+        assert!(!fixture.log.exists());
     }
 }
 
@@ -181,12 +180,16 @@ fn test_changed_runs_installed_js_runners_only() {
     git(&["init", "-q", "--template="]);
     fs::write(fixture.work.join("app.ts"), "export const a = 1;\n").unwrap();
     git(&["add", "app.ts"]);
-    fixture.bdo(&["test", "--changed"]);
-    let argv = fixture.argv();
-    assert_eq!(
-        argv.get(..2),
-        Some(&["--no-install".to_string(), "--".into()][..]),
-        "{argv:?}"
+    let missing = fixture.bdo(&["test", "--changed"]);
+    assert!(!missing.status.success(), "{missing:?}");
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("vitest") && stderr.contains("PATH"),
+        "{stderr}"
     );
-    assert_eq!(argv.get(2).map(String::as_str), Some("vitest"), "{argv:?}");
+    assert!(!fixture.log.exists());
+    fixture.recorder("vitest");
+    let installed = fixture.bdo(&["test", "--changed"]);
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(fixture.argv(), ["related", "--run", "app.ts"]);
 }

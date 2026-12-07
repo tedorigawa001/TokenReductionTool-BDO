@@ -2,9 +2,8 @@
 
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
-use crate::core::utils::{resolved_command, tool_exists};
+use crate::core::utils::js_tool_command;
 use anyhow::{Context, Result};
-use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub enum PrismaCommand {
@@ -28,19 +27,10 @@ pub fn run(cmd: PrismaCommand, args: &[String], verbose: u8) -> Result<i32> {
     }
 }
 
-/// Create a Command that will run prisma (tries global first, then npx)
-fn create_prisma_command() -> Command {
-    if tool_exists("prisma") {
-        resolved_command("prisma")
-    } else {
-        crate::core::utils::npx_installed("prisma")
-    }
-}
-
 fn run_generate(args: &[String], verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
-    let mut cmd = create_prisma_command();
+    let mut cmd = js_tool_command("prisma")?;
     cmd.arg("generate");
 
     for arg in args {
@@ -83,7 +73,7 @@ fn run_generate(args: &[String], verbose: u8) -> Result<i32> {
 fn run_migrate(subcommand: MigrateSubcommand, args: &[String], verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
-    let mut cmd = create_prisma_command();
+    let mut cmd = js_tool_command("prisma")?;
     cmd.arg("migrate");
 
     let cmd_name = match &subcommand {
@@ -148,7 +138,7 @@ fn run_migrate(subcommand: MigrateSubcommand, args: &[String], verbose: u8) -> R
 fn run_db_push(args: &[String], verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
-    let mut cmd = create_prisma_command();
+    let mut cmd = js_tool_command("prisma")?;
     cmd.arg("db").arg("push");
 
     for arg in args {

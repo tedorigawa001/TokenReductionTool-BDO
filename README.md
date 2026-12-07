@@ -351,6 +351,9 @@ bdo test <cmd>                  # Generic test wrapper - failures only (-90%)
 bdo test --changed              # Run only tests for changed Rust files (+ --against <ref>)
 ```
 
+JavaScript tools must already be on PATH. Bushido does not invoke a package
+manager to find or install a missing tool. For Playwright, use the Node.js CLI.
+
 `bdo test --changed` derives `cargo test -- <stems>` from the git change set
 (file stem = inline test module, e.g. `src/core/outline.rs` → `outline`) and
 runs just those, failures-only — pairs with `bdo review`/`bdo map --changed`.

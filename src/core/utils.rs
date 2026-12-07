@@ -370,26 +370,10 @@ pub fn shell_command(command: &str) -> Command {
     c
 }
 
-/// `npx` limited to what is already installed. Without `--no-install`, npx
-/// downloads and runs a package of that name when the tool is missing (it
-/// assumes yes when stdin is not a terminal), and a repository's `.npmrc`
-/// chooses the registry.
-pub fn npx_installed(tool: &str) -> Command {
-    let mut c = resolved_command("npx");
-    c.arg("--no-install").arg("--").arg(tool);
-    c
-}
-
-/// The tool itself when it is on PATH, otherwise `npx --no-install`, which
-/// finds it in `node_modules/.bin`. Never `yarn exec` or `pnpm exec`: chosen
-/// by a repository's lockfile, they run a repository's `yarnPath` script or
-/// download the pnpm version its `packageManager` names.
-pub fn package_manager_exec(tool: &str) -> Command {
-    if tool_exists(tool) {
-        resolved_command(tool)
-    } else {
-        npx_installed(tool)
-    }
+/// Execute an explicitly selected JS tool from PATH without passing through
+/// a package manager or automatically searching project-local binaries.
+pub fn js_tool_command(tool: &str) -> Result<Command> {
+    resolve_binary(tool).map(Command::new)
 }
 
 /// Resolve a binary name to its full path, honoring PATHEXT on Windows.

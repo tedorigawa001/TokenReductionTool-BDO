@@ -49,7 +49,15 @@ pub fn run_changed_tests(against: Option<&str>, command: &[String], verbose: u8)
     let mut worst = 0;
     for tc in &plan {
         println!("bdo test --changed [{}]: {}", tc.lang, tc.display);
-        let code = match runner::run_test_argv(&tc.program, &tc.args, &tc.display, verbose) {
+        let result = if tc.lang == "js" {
+            crate::core::utils::js_tool_command(&tc.program).and_then(|mut cmd| {
+                cmd.args(&tc.args);
+                runner::run_test_command(cmd, &tc.display, verbose)
+            })
+        } else {
+            runner::run_test_argv(&tc.program, &tc.args, &tc.display, verbose)
+        };
+        let code = match result {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("bdo test --changed [{}]: {:#}", tc.lang, e);

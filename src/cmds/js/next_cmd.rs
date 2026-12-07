@@ -2,19 +2,12 @@
 
 use crate::core::runner;
 use crate::core::truncate::CAP_WARNINGS;
-use crate::core::utils::{resolved_command, strip_ansi, tool_exists, truncate};
+use crate::core::utils::{js_tool_command, strip_ansi, truncate};
 use anyhow::Result;
 use regex::Regex;
 
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
-    // Try next directly first, fallback to npx if not found
-    let next_exists = tool_exists("next");
-
-    let mut cmd = if next_exists {
-        resolved_command("next")
-    } else {
-        crate::core::utils::npx_installed("next")
-    };
+    let mut cmd = js_tool_command("next")?;
 
     cmd.arg("build");
 
@@ -26,8 +19,7 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     }
 
     if verbose > 0 {
-        let tool = if next_exists { "next" } else { "npx next" };
-        eprintln!("Running: {} build", tool);
+        eprintln!("Running: next build");
     }
 
     runner::run_filtered(

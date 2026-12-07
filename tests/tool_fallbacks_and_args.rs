@@ -101,18 +101,27 @@ fn lockfile_repo(lockfile: &str, pm: &str) -> Sandbox {
 }
 
 #[test]
-fn missing_js_tool_never_goes_through_yarn_or_pnpm_exec() {
+fn missing_js_tool_fails_without_calling_a_package_manager() {
     for (lockfile, pm) in [("yarn.lock", "yarn"), ("pnpm-lock.yaml", "pnpm")] {
         for (args, tool) in [
             (&["vitest", "run"][..], "vitest"),
             (&["jest"][..], "jest"),
             (&["prettier", "--check", "."][..], "prettier"),
             (&["playwright", "test"][..], "playwright"),
+            (&["lint", "eslint", "src"][..], "eslint"),
+            (&["format", "biome", "--check", "."][..], "biome"),
+            (&["next", "build"][..], "next"),
+            (&["tsc"][..], "tsc"),
+            (&["prisma", "generate"][..], "prisma"),
+            (&["--raw", "vitest", "run"][..], "vitest"),
         ] {
             let sandbox = lockfile_repo(lockfile, pm);
             let out = sandbox.bdo(args);
+            assert!(!out.status.success(), "{args:?}");
             assert_not_ran(&sandbox, pm);
-            assert_ran(&sandbox, &out, &format!("npx [--no-install] [--] [{tool}]"));
+            assert_not_ran(&sandbox, "npx");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(tool) && stderr.contains("PATH"), "{stderr}");
         }
     }
 }
@@ -180,6 +189,24 @@ fn user_reporters_are_kept_and_bdo_does_not_add_its_own() {
         &out,
         "vitest [run] [--reporter=junit] [--outputFile=report.xml] ",
     );
+}
+
+#[test]
+fn vitest_and_jest_keep_option_like_operands_after_the_separator() {
+    for (tool, expected) in [
+        (
+            "vitest",
+            "vitest [run] [--reporter=json] [--] [--watch] [--reporter=dot] ",
+        ),
+        (
+            "jest",
+            "jest [--no-watch] [--json] [--] [--watch] [--reporter=dot] ",
+        ),
+    ] {
+        let sandbox = Sandbox::new(&[tool]);
+        let out = sandbox.bdo(&[tool, "--", "--watch", "--reporter=dot"]);
+        assert_ran(&sandbox, &out, expected);
+    }
 }
 
 #[test]

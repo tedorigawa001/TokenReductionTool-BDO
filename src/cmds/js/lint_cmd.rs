@@ -4,7 +4,7 @@ use crate::core::config;
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
 use crate::core::truncate::{CAP_ERRORS, CAP_WARNINGS};
-use crate::core::utils::{package_manager_exec, resolved_command, truncate};
+use crate::core::utils::{js_tool_command, resolved_command, truncate};
 use crate::mypy_cmd;
 use crate::ruff_cmd;
 use anyhow::{Context, Result};
@@ -138,11 +138,11 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     let (linter, explicit) = detect_linter(effective_args);
 
     // Python linters use resolved_command() directly (they're on PATH via pip/pipx)
-    // JS linters use package_manager_exec (npx/pnpm exec)
+    // JS linters must be on PATH; do not invoke any package manager.
     let mut cmd = if is_python_linter(linter) {
         resolved_command(linter)
     } else {
-        package_manager_exec(linter)
+        js_tool_command(linter)?
     };
 
     // Raw mode (`--raw` / BDO_RAW=1): run the same check, but without the

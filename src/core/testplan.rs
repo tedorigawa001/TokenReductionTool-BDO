@@ -210,21 +210,18 @@ pub fn js_test_cmd(changes: &[Change], root: &Path) -> Option<(String, Vec<Strin
     if files.is_empty() {
         return None;
     }
-    let (args, prefix) = match js_runner(root) {
-        // `--no-install`: never download a runner that is not installed.
+    let (program, args, prefix) = match js_runner(root) {
         JsRunner::Jest => (
-            &["--no-install", "--", "jest", "--findRelatedTests"][..],
-            "npx jest --findRelatedTests",
+            "jest",
+            &["--findRelatedTests"][..],
+            "jest --findRelatedTests",
         ),
-        JsRunner::Vitest => (
-            &["--no-install", "--", "vitest", "related", "--run"][..],
-            "npx vitest related --run",
-        ),
+        JsRunner::Vitest => ("vitest", &["related", "--run"][..], "vitest related --run"),
     };
     let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     args.extend(files.iter().cloned());
     let display = format!("{prefix} {}", display_join(&files));
-    Some(("npx".to_string(), args, display))
+    Some((program.to_string(), args, display))
 }
 
 enum JsRunner {
@@ -395,9 +392,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let changes = vec![ch("M", "src/app.ts"), ch("D", "src/gone.ts")];
         let (program, args, display) = js_test_cmd(&changes, dir.path()).unwrap();
-        assert_eq!(program, "npx");
-        assert_eq!(args[..3], ["--no-install", "--", "vitest"]);
-        assert!(display.starts_with("npx vitest related --run "));
+        assert_eq!(program, "vitest");
+        assert_eq!(args[..2], ["related", "--run"]);
+        assert!(display.starts_with("vitest related --run "));
         assert!(display.contains("'src/app.ts'"));
         assert!(args.contains(&"src/app.ts".to_string()));
         assert!(!display.contains("gone"));
@@ -412,9 +409,9 @@ mod tests {
         )
         .unwrap();
         let (program, args, display) = js_test_cmd(&[ch("M", "src/app.jsx")], dir.path()).unwrap();
-        assert_eq!(program, "npx");
-        assert_eq!(args[..3], ["--no-install", "--", "jest"]);
-        assert!(display.starts_with("npx jest --findRelatedTests "));
+        assert_eq!(program, "jest");
+        assert_eq!(args[0], "--findRelatedTests");
+        assert!(display.starts_with("jest --findRelatedTests "));
     }
 
     #[test]

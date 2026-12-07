@@ -52,7 +52,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("next", &["next", "build", "--zz"]),
     ("eslint", &["lint", "--zz", "src"]),
     ("prettier", &["prettier", "--check", "zz"]),
-    ("npx", &["playwright", "test", "--zz"]),
+    ("playwright", &["playwright", "test", "--zz"]),
     ("cargo", &["cargo", "build", "--zz"]),
     ("cargo", &["cargo", "test", "--zz"]),
     ("cargo", &["cargo", "clippy", "--zz"]),

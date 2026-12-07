@@ -47,7 +47,10 @@ pub fn maybe_ping() {
     }
 
     // Check last ping time
-    let marker = telemetry_marker_path();
+    // No per-user data directory: no place to record the last ping, so no ping.
+    let Some(marker) = telemetry_marker_path() else {
+        return;
+    };
     if let Ok(metadata) = std::fs::metadata(&marker) {
         if let Ok(modified) = metadata.modified() {
             if let Ok(elapsed) = modified.elapsed() {
@@ -161,7 +164,10 @@ pub fn generate_device_hash() -> String {
 fn get_or_create_salt() -> String {
     CACHED_SALT
         .get_or_init(|| {
-            let salt_path = salt_file_path();
+            // Without a data directory the salt lives for this process only.
+            let Some(salt_path) = salt_file_path() else {
+                return random_salt();
+            };
 
             if let Ok(contents) = std::fs::read_to_string(&salt_path) {
                 let trimmed = contents.trim().to_string();
@@ -202,11 +208,11 @@ fn random_salt() -> String {
     })
 }
 
-pub fn salt_file_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("bdo")
-        .join(".device_salt")
+/// `None` without a per-user data directory. There is no fallback to a
+/// shared one such as `/tmp`, where another user could plant the file or a
+/// link at its name.
+pub fn salt_file_path() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join("bdo").join(".device_salt"))
 }
 
 fn get_stats(tracker: &tracking::Tracker) -> (i64, Vec<String>, Option<f64>, i64, i64) {
@@ -433,12 +439,11 @@ fn install_method_from_path(path: &str) -> &'static str {
     }
 }
 
-pub fn telemetry_marker_path() -> PathBuf {
-    let data_dir = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(BDO_DATA_DIR);
+/// `None` without a per-user data directory; see [`salt_file_path`].
+pub fn telemetry_marker_path() -> Option<PathBuf> {
+    let data_dir = dirs::data_local_dir()?.join(BDO_DATA_DIR);
     let _ = std::fs::create_dir_all(&data_dir);
-    data_dir.join(".telemetry_last_ping")
+    Some(data_dir.join(".telemetry_last_ping"))
 }
 
 fn touch_marker(path: &PathBuf) {
@@ -483,14 +488,14 @@ mod tests {
 
     #[test]
     fn test_salt_file_path_is_in_bdo_dir() {
-        let path = salt_file_path();
+        let path = salt_file_path().expect("data directory");
         assert!(path.to_string_lossy().contains("bdo"));
         assert!(path.to_string_lossy().contains(".device_salt"));
     }
 
     #[test]
     fn test_marker_path_exists() {
-        let path = telemetry_marker_path();
+        let path = telemetry_marker_path().expect("data directory");
         assert!(path.to_string_lossy().contains("bdo"));
     }
 

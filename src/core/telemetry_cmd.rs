@@ -45,8 +45,8 @@ fn run_status() -> Result<()> {
         println!("  env override:  BDO_TELEMETRY_DISABLED=1 (blocked)");
     }
 
-    let salt_path = super::telemetry::salt_file_path();
-    if salt_path.exists() {
+    let salt_exists = super::telemetry::salt_file_path().is_some_and(|p| p.exists());
+    if salt_exists {
         let hash = super::telemetry::generate_device_hash();
         println!("  device hash:   {}...{}", &hash[..8], &hash[56..]);
     } else {
@@ -111,31 +111,31 @@ fn run_disable() -> Result<()> {
 fn run_forget() -> Result<()> {
     crate::hooks::init::save_telemetry_consent(false)?;
 
-    let salt_path = super::telemetry::salt_file_path();
+    let salt_path = super::telemetry::salt_file_path().filter(|p| p.exists());
     let marker_path = super::telemetry::telemetry_marker_path();
 
     // Compute device hash before deleting the salt
-    let device_hash = if salt_path.exists() {
-        Some(super::telemetry::generate_device_hash())
-    } else {
-        None
-    };
+    let device_hash = salt_path
+        .as_ref()
+        .map(|_| super::telemetry::generate_device_hash());
 
-    if salt_path.exists() {
-        std::fs::remove_file(&salt_path)
+    if let Some(salt_path) = &salt_path {
+        std::fs::remove_file(salt_path)
             .with_context(|| format!("Failed to delete {}", salt_path.display()))?;
     }
 
-    if marker_path.exists() {
+    if let Some(marker_path) = marker_path.filter(|p| p.exists()) {
         let _ = std::fs::remove_file(&marker_path);
     }
 
     // Purge local tracking database (GDPR Art. 17 — right to erasure applies to local data too)
-    let db_path = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(super::constants::BDO_DATA_DIR)
-        .join(super::constants::HISTORY_DB);
-    if db_path.exists() {
+    // Without a data directory there is no default database. The old fallback
+    // to "." could delete a `bdo/history.db` in whatever directory this ran in.
+    let db_path = dirs::data_local_dir().map(|dir| {
+        dir.join(super::constants::BDO_DATA_DIR)
+            .join(super::constants::HISTORY_DB)
+    });
+    if let Some(db_path) = db_path.filter(|p| p.exists()) {
         match std::fs::remove_file(&db_path) {
             Ok(()) => println!("Local tracking database deleted: {}", db_path.display()),
             Err(e) => eprintln!("bdo: could not delete {}: {}", db_path.display(), e),

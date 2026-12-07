@@ -46,6 +46,31 @@ fn summary(home: &Path) -> serde_json::Value {
 }
 
 #[test]
+fn proxy_records_the_executable_separately_from_the_display_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let db = fresh_db(&home);
+    let folder = home.join("Private Folder");
+    std::fs::create_dir(&folder).unwrap();
+    let tool = folder.join("my echo");
+    // A script, not a link to /bin/echo: a multi-call coreutils (uutils on
+    // the Ubuntu runner) refuses to run under a name it does not know.
+    std::fs::write(&tool, "#!/bin/sh\necho \"$@\"\n").unwrap();
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let out = bdo(&home, &["proxy", tool.to_str().unwrap(), "hello"]);
+    assert!(out.status.success(), "{out:?}");
+    let (label, display): (String, String) = db
+        .query_row(
+            "SELECT tool_label, rtk_cmd FROM commands WHERE rtk_cmd LIKE 'bdo proxy %'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(label, "my echo");
+    assert_eq!(display, format!("bdo proxy {} hello", tool.display()));
+}
+
+#[test]
 fn gain_reports_savings_without_bdo_proxy_alongside_the_total() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().canonicalize().unwrap();

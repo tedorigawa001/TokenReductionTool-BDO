@@ -1437,7 +1437,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     let error_message = core::utils::strip_ansi(&parse_error.to_string());
 
     // Start timer before execution to capture actual command runtime
-    let timer = core::tracking::TimedExecution::start();
+    let timer = core::tracking::TimedExecution::start().with_tool(&args[0]);
 
     // TOML filter lookup — bypass with BDO_NO_TOML=1
     // Use basename of args[0] so absolute paths (/usr/bin/make) still match "^make\b".
@@ -2921,7 +2921,9 @@ fn run_cli() -> Result<i32> {
             let text_sample = String::from_utf8_lossy(&text_sample);
             let original = format!("{} {}", cmd_name, cmd_args.join(" "));
             let tracked = format!("bdo proxy {} {}", cmd_name, cmd_args.join(" "));
-            timer.track(&original, &tracked, &text_sample, &text_sample);
+            timer
+                .with_tool(&cmd_name)
+                .track(&original, &tracked, &text_sample, &text_sample);
 
             core::utils::exit_code_from_status(&status, &cmd_name)
         }

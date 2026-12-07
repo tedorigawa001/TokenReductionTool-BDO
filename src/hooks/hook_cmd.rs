@@ -240,7 +240,7 @@ fn open_private_audit_log(path: &std::path::Path) -> Option<std::fs::File> {
 fn audit_log_inner(action: &str, original: &str, rewritten: &str) -> Option<()> {
     // Resolve via the shared helper so the writer honors BDO_AUDIT_DIR and stays
     // aligned with the reader (`bdo hook-audit`).
-    let path = crate::hooks::hook_audit_cmd::default_log_path();
+    let path = crate::hooks::hook_audit_cmd::default_log_path()?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).ok()?;
     }

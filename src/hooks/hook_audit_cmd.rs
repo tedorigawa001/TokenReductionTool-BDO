@@ -48,18 +48,22 @@ fn read_log_tail(path: &std::path::Path) -> Result<(String, bool)> {
     let len = metadata.len();
     let cut = len > MAX_LOG_READ;
     if cut {
-        file.seek(SeekFrom::Start(len - MAX_LOG_READ))?;
+        // Include one byte of lookbehind: if it is a newline the entire
+        // first record in the window is intact.
+        file.seek(SeekFrom::Start(len - MAX_LOG_READ - 1))?;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_LOG_READ).read_to_end(&mut bytes)?;
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if cut {
-        // Drop the partial line the cut landed in.
-        text = text
-            .split_once('\n')
-            .map_or(String::new(), |(_, rest)| rest.to_string());
-    }
-    Ok((text, cut))
+    file.take(MAX_LOG_READ + u64::from(cut))
+        .read_to_end(&mut bytes)?;
+    let start = if cut {
+        bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |i| i + 1)
+    } else {
+        0
+    };
+    Ok((String::from_utf8_lossy(&bytes[start..]).into_owned(), cut))
 }
 
 /// A single parsed audit log entry.
@@ -233,6 +237,23 @@ pub fn run(since_days: u64, verbose: u8) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_tail_keeps_whole_first_line_only() {
+        use std::io::Write;
+        for (prefix, keep) in [(b"old\n", true), (b"part", false)] {
+            let mut log = tempfile::NamedTempFile::new().unwrap();
+            log.write_all(prefix).unwrap();
+            log.write_all(b"first\nsecond\n").unwrap();
+            log.as_file()
+                .set_len(MAX_LOG_READ + prefix.len() as u64)
+                .unwrap();
+            let (tail, cut) = read_log_tail(log.path()).unwrap();
+            assert!(cut);
+            assert_eq!(tail.starts_with("first\n"), keep);
+            assert!(tail.starts_with(if keep { "first\nsecond\n" } else { "second\n" }));
+        }
+    }
 
     #[test]
     fn test_parse_line_rewrite() {

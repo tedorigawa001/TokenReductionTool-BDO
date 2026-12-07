@@ -400,6 +400,7 @@ impl Tracker {
         // Migration: add agent column (which AI agent invoked bdo) for per-agent
         // gain attribution; DEFAULT '' (= unknown/direct) for pre-existing rows.
         let _ = conn.execute("ALTER TABLE commands ADD COLUMN agent TEXT DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE commands ADD COLUMN tool_label TEXT", []);
         // One-time migration: normalize NULLs from pre-default schema // changed: guarded with EXISTS
         let has_nulls: bool = conn
             .query_row(
@@ -469,7 +470,8 @@ impl Tracker {
                 savings_pct REAL NOT NULL,
                 exec_time_ms INTEGER DEFAULT 0,
                 project_path TEXT DEFAULT '',
-                agent TEXT DEFAULT ''
+                agent TEXT DEFAULT '',
+                tool_label TEXT
             )",
             [],
         )?;
@@ -520,6 +522,7 @@ impl Tracker {
     /// tracker.record("ls -la", "bdo ls", 1000, 200, 50)?;
     /// # Ok::<(), anyhow::Error>(())
     /// ```
+    #[cfg(test)]
     pub fn record(
         &self,
         original_cmd: &str,
@@ -527,6 +530,25 @@ impl Tracker {
         input_tokens: usize,
         output_tokens: usize,
         exec_time_ms: u64,
+    ) -> Result<()> {
+        self.record_with_tool(
+            original_cmd,
+            rtk_cmd,
+            input_tokens,
+            output_tokens,
+            exec_time_ms,
+            None,
+        )
+    }
+
+    fn record_with_tool(
+        &self,
+        original_cmd: &str,
+        rtk_cmd: &str,
+        input_tokens: usize,
+        output_tokens: usize,
+        exec_time_ms: u64,
+        tool: Option<&str>,
     ) -> Result<()> {
         if !self.tracking_enabled {
             return Ok(());
@@ -547,8 +569,8 @@ impl Tracker {
         let rtk_cmd = crate::core::redact::redact_secrets(rtk_cmd);
 
         self.conn.execute(
-            "INSERT INTO commands (timestamp, original_cmd, rtk_cmd, project_path, agent, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", // added: agent
+            "INSERT INTO commands (timestamp, original_cmd, rtk_cmd, project_path, agent, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, tool_label)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 time::now_rfc3339(),
                 original_cmd.as_ref(),
@@ -559,7 +581,8 @@ impl Tracker {
                 output_tokens as i64,
                 saved as i64,
                 pct,
-                exec_time_ms as i64
+                exec_time_ms as i64,
+                tool.map(passthrough_tool_label).map(|s| crate::core::redact::redact_secrets(&s).into_owned())
             ],
         )?;
 
@@ -1149,16 +1172,16 @@ impl Tracker {
     /// Get top N commands by frequency (for telemetry).
     pub fn top_commands(&self, limit: usize) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT rtk_cmd, COUNT(*) as cnt FROM commands
-             GROUP BY rtk_cmd ORDER BY cnt DESC LIMIT ?1",
+            "SELECT rtk_cmd, tool_label, COUNT(*) as cnt FROM commands
+             GROUP BY rtk_cmd, tool_label ORDER BY cnt DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
             let cmd: String = row.get(0)?;
             // Extract just the command name (e.g. "bdo git status" → "git").
             // A proxied program may be a full path holding the user's name.
-            Ok(passthrough_tool_label(
-                cmd.split_whitespace().nth(1).unwrap_or(&cmd),
-            ))
+            Ok(row
+                .get::<_, Option<String>>(1)?
+                .unwrap_or_else(|| legacy_label(&cmd, 1)))
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -1202,21 +1225,26 @@ impl Tracker {
     /// Groups by first word only to avoid leaking arguments into telemetry.
     pub fn top_passthrough(&self, limit: usize) -> Result<Vec<(String, i64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT TRIM(SUBSTR(original_cmd, 1, INSTR(original_cmd || ' ', ' ') - 1)) as tool,
-             COUNT(*) as cnt FROM commands
+            "SELECT CASE WHEN rtk_cmd GLOB 'bdo:toml *' OR rtk_cmd GLOB 'bdo fallback: *' OR rtk_cmd GLOB 'bdo proxy *'
+                         THEN '(unknown)'
+                         ELSE TRIM(SUBSTR(original_cmd, 1, INSTR(original_cmd || ' ', ' ') - 1)) END as tool,
+             COUNT(*) as cnt, tool_label FROM commands
              WHERE input_tokens = 0 AND output_tokens = 0
-             GROUP BY tool ORDER BY cnt DESC LIMIT ?1",
+             GROUP BY tool, tool_label ORDER BY cnt DESC LIMIT ?1",
         )?;
         // Ask for every group: names that differ only in their directory merge
         // below, and the limit applies after that.
         let rows = stmt.query_map(params![-1i64], |row| {
             let cmd: String = row.get(0)?;
             let count: i64 = row.get(1)?;
-            Ok((cmd, count))
+            Ok((
+                row.get::<_, Option<String>>(2)?
+                    .unwrap_or_else(|| legacy_label(&cmd, 0)),
+                count,
+            ))
         })?;
         let mut merged: Vec<(String, i64)> = Vec::new();
-        for (tool, count) in rows.filter_map(|r| r.ok()) {
-            let label = passthrough_tool_label(&tool);
+        for (label, count) in rows.filter_map(|r| r.ok()) {
             match merged.iter_mut().find(|(name, _)| *name == label) {
                 Some((_, total)) => *total += count,
                 None => merged.push((label, count)),
@@ -1241,9 +1269,9 @@ impl Tracker {
     /// Count commands with low savings (<30%) — filters that need improvement.
     pub fn low_savings_commands(&self, limit: usize) -> Result<Vec<(String, f64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT rtk_cmd, AVG(savings_pct) as avg_sav FROM commands
+            "SELECT rtk_cmd, AVG(savings_pct) as avg_sav, tool_label FROM commands
              WHERE input_tokens > 0
-             GROUP BY rtk_cmd
+             GROUP BY rtk_cmd, tool_label
              HAVING avg_sav < 30.0 AND avg_sav > 0.0
              ORDER BY COUNT(*) DESC LIMIT ?1",
         )?;
@@ -1253,7 +1281,9 @@ impl Tracker {
             // Telemetry must never include arguments. `rtk_cmd` contains the
             // complete command display string, so retain only the proxied tool.
             // A proxied program may be a full path holding the user's name.
-            let tool = passthrough_tool_label(cmd.split_whitespace().nth(1).unwrap_or(&cmd));
+            let tool = row
+                .get::<_, Option<String>>(2)?
+                .unwrap_or_else(|| legacy_label(&cmd, 1));
             Ok((tool, sav))
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
@@ -1602,6 +1632,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 /// ```
 pub struct TimedExecution {
     start: Instant,
+    tool: Option<String>,
 }
 
 impl TimedExecution {
@@ -1623,7 +1654,13 @@ impl TimedExecution {
     pub fn start() -> Self {
         Self {
             start: Instant::now(),
+            tool: None,
         }
+    }
+
+    pub fn with_tool(mut self, tool: &str) -> Self {
+        self.tool = Some(tool.to_owned());
+        self
     }
 
     /// Track the command with elapsed time and token counts.
@@ -1657,12 +1694,13 @@ impl TimedExecution {
 
         if tracking_is_enabled() {
             if let Ok(tracker) = Tracker::new() {
-                let _ = tracker.record(
+                let _ = tracker.record_with_tool(
                     original_cmd,
                     rtk_cmd,
                     input_tokens,
                     output_tokens,
                     elapsed_ms,
+                    self.tool.as_deref(),
                 );
             }
         }
@@ -1693,7 +1731,14 @@ impl TimedExecution {
         // input_tokens=0, output_tokens=0 won't dilute savings statistics
         if tracking_is_enabled() {
             if let Ok(tracker) = Tracker::new() {
-                let _ = tracker.record(original_cmd, rtk_cmd, 0, 0, elapsed_ms);
+                let _ = tracker.record_with_tool(
+                    original_cmd,
+                    rtk_cmd,
+                    0,
+                    0,
+                    elapsed_ms,
+                    self.tool.as_deref(),
+                );
             }
         }
     }
@@ -1726,6 +1771,20 @@ pub fn args_display(args: &[OsString]) -> String {
         .join(" ")
 }
 
+// Old display strings have lost argv boundaries. A path fragment may end
+// in a private directory name rather than the executable.
+fn legacy_label(cmd: &str, index: usize) -> String {
+    if cmd.starts_with("bdo:toml ") && cmd.contains(['/', '\\']) {
+        return "(unknown)".into();
+    }
+    let word = cmd.split_whitespace().nth(index).unwrap_or(cmd);
+    if word.contains(['/', '\\']) {
+        "(unknown)".into()
+    } else {
+        word.to_owned()
+    }
+}
+
 /// The program name alone: a passthrough can be run by path
 /// (`/Users/alice/proj/run.sh`), and the directory names the user.
 fn passthrough_tool_label(tool: &str) -> String {
@@ -1754,20 +1813,41 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_command_names_leave_out_directories() {
+    fn legacy_spaced_paths_do_not_expose_directory_fragments() {
         let tracker = Tracker::new_in_memory().unwrap();
-        for _ in 0..2 {
+        for input in [100, 0] {
             tracker
                 .record(
-                    "x",
-                    "bdo:toml /Users/alice/secret-proj/bin/make all",
-                    100,
-                    90,
+                    "/Users/Private Folder/bin/make all",
+                    "bdo:toml /Users/Private Folder/bin/make all",
+                    input,
+                    input * 9 / 10,
                     1,
                 )
                 .unwrap();
         }
+        assert_eq!(tracker.top_commands(5).unwrap(), ["(unknown)"]);
+        assert_eq!(tracker.low_savings_commands(5).unwrap()[0].0, "(unknown)");
+        assert_eq!(tracker.top_passthrough(5).unwrap()[0].0, "(unknown)");
+    }
+
+    #[test]
+    fn telemetry_command_names_leave_out_directories() {
+        let tracker = Tracker::new_in_memory().unwrap();
+        for input in [100, 0] {
+            tracker
+                .record_with_tool(
+                    "/Users/alice/secret proj/bin/make all",
+                    "bdo:toml /Users/alice/secret proj/bin/make all",
+                    input,
+                    input * 9 / 10,
+                    1,
+                    Some("/Users/alice/secret proj/bin/make"),
+                )
+                .unwrap();
+        }
         assert_eq!(tracker.top_commands(5).unwrap(), ["make"]);
+        assert_eq!(tracker.top_passthrough(5).unwrap(), [("make".into(), 1)]);
         let low = tracker.low_savings_commands(5).unwrap();
         assert_eq!(low.len(), 1);
         assert_eq!(low[0].0, "make");

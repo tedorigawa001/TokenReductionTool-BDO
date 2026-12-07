@@ -517,6 +517,12 @@ The most effective way to use Bushido. The hook intercepts Bash commands and rew
 
 **Which commands are rewritten**: the hook never gives a command a weaker permission than your own rules would. It rewrites a command only when your permission rules decide it: an allow rule (the rewrite runs without a prompt) or an ask rule (you are still asked). A command that no rule covers is left unchanged for the agent to evaluate. To have a command filtered automatically, allow it, e.g. `Bash(git status:*)`.
 
+**Policy the hook cannot see**: the hook reads the agent's settings files, including Claude Code's `managed-settings.json` and `managed-settings.d/`. If a policy source it does not read exists, it rewrites nothing and leaves every command to the agent:
+- Claude Code: server-managed settings, macOS configuration profiles, and under WSL the Windows managed settings.
+- Gemini CLI: system settings, system defaults, policy TOML files.
+
+Rules given on the command line (`--disallowedTools`, `--settings`, Gemini's `--admin-policy`) are not visible to the hook at all. Put such rules in a settings file, or write them for both forms, e.g. `Bash(git push:*)` and `Bash(bdo git push:*)`. Windows registry policy is not checked either.
+
 **Result**: every command your rules cover runs through bdo, across all conversations and subagents, with zero token overhead.
 
 **Scope note:** this only applies to Bash tool calls. Claude Code built-in tools such as `Read`, `Grep`, and `Glob` bypass the hook, so use shell commands or explicit `bdo` commands when you want Bushido filtering there.

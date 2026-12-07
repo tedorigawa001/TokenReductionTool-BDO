@@ -38,12 +38,23 @@ pub enum Host {
     Gemini,
 }
 
-pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
-    let (deny_rules, ask_rules, allow_rules) = match host {
+struct LoadedRules {
+    deny: Vec<String>,
+    ask: Vec<String>,
+    allow: Vec<String>,
+    defer_rewrite: bool,
+}
+
+fn load_rules(host: Host) -> LoadedRules {
+    match host {
         Host::Claude => load_permission_rules(),
         Host::Cursor => load_cursor_rules(),
         Host::Gemini => load_gemini_rules(),
-    };
+    }
+}
+
+pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
+    let rules = load_rules(host);
     // Claude Code reads `Bash(git push)` as exactly `git push`; Cursor's and
     // Gemini's rules without a wildcard are prefixes.
     let allow_match = match host {
@@ -55,14 +66,33 @@ pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
     let transparent_prefixes = crate::core::config::Config::load()
         .map(|c| c.hooks.transparent_prefixes)
         .unwrap_or_default();
-    check_command_with_rules_matching(
-        cmd,
-        &deny_rules,
-        &ask_rules,
-        &allow_rules,
-        allow_match,
-        &transparent_prefixes,
-    )
+    rules.verdict(cmd, allow_match, &transparent_prefixes)
+}
+
+impl LoadedRules {
+    fn verdict(
+        &self,
+        cmd: &str,
+        allow_match: AllowMatch,
+        prefixes: &[String],
+    ) -> PermissionVerdict {
+        let verdict = check_command_with_rules_matching(
+            cmd,
+            &self.deny,
+            &self.ask,
+            &self.allow,
+            allow_match,
+            prefixes,
+        );
+        // Even without explicit ask rules, an expansion can synthesize Ask.
+        // Keep Deny and Confirm, neither of which rewrites the original input.
+        match verdict {
+            PermissionVerdict::Allow | PermissionVerdict::Ask if self.defer_rewrite => {
+                PermissionVerdict::Default
+            }
+            _ => verdict,
+        }
+    }
 }
 
 /// Whether a deny rule matches `cmd` only once bdo looks past a wrapper or
@@ -70,12 +100,7 @@ pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
 /// The host matches its rules against the command as written, so it would
 /// not apply that rule: the hook has to say `deny` itself.
 pub fn deny_hidden_from_host(cmd: &str, host: Host) -> bool {
-    let (deny_rules, _, _) = match host {
-        Host::Claude => load_permission_rules(),
-        Host::Cursor => load_cursor_rules(),
-        Host::Gemini => load_gemini_rules(),
-    };
-    !deny_matches_as_written(cmd, &deny_rules)
+    !deny_matches_as_written(cmd, &load_rules(host).deny)
 }
 
 /// Whether a deny rule matches a segment of `cmd` as written, quoting aside.
@@ -238,46 +263,242 @@ fn rule_concerns_command(rule: &str, canon: &CanonicalSegment) -> bool {
         || canon.first_word.contains(['$', '*', '?', '[', '{', '`'])
 }
 
-/// Load deny, ask, and allow Bash rules from all Claude Code settings files.
+/// Load deny, ask, and allow Bash rules from Claude Code's settings files.
 ///
-/// Files read (in order, later files do not override earlier ones — all are merged):
+/// Files read (all are merged; a deny anywhere wins over an allow anywhere):
 /// 1. `$PROJECT_ROOT/.claude/settings.json`
 /// 2. `$PROJECT_ROOT/.claude/settings.local.json`
-/// 3. `~/.claude/settings.json`
-/// 4. `~/.claude/settings.local.json`
+/// 3. `settings.json` under CLAUDE_CONFIG_DIR (default: ~/.claude)
+/// 4. `settings.local.json` in the same directory
+/// 5. the administrator's `managed-settings.json`, then `managed-settings.d/*.json`
+///
+/// With `allowManagedPermissionRulesOnly` in the managed settings, Claude Code
+/// ignores all three kinds of permission rules in files 1–4, and so does bdo.
 ///
 /// Missing files are skipped. A file that exists but cannot be used (malformed
 /// JSON, a FIFO or device, over 1 MiB) may hold deny or ask rules bdo cannot
-/// see, so then no allow rule counts: the verdict is never `Allow`, and the
-/// hook defers to the host, which applies its own settings.
-fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
+/// see. The same holds for managed policy bdo does not read (server-managed
+/// settings, a macOS configuration profile) and for rules given on Claude
+/// Code's command line. In the first two cases no allow or ask rule counts:
+/// bdo does not rewrite, and the host judges the command as written.
+fn load_permission_rules() -> LoadedRules {
+    load_claude_rules_from(&ClaudeSources {
+        settings: get_settings_paths(),
+        managed_dir: claude_managed_dir(),
+        unread_policies: claude_unread_policy_paths(),
+    })
+}
+
+/// Where [`load_claude_rules_from`] looks; separate so tests can point it at
+/// temporary directories.
+struct ClaudeSources {
+    settings: Vec<PathBuf>,
+    /// The directory of `managed-settings.json` and `managed-settings.d/`.
+    managed_dir: Option<PathBuf>,
+    /// Managed policy sources bdo does not read. Each one that exists may hold
+    /// deny rules, and Claude Code ranks it above `managed-settings.json`.
+    unread_policies: Vec<PathBuf>,
+}
+
+fn load_claude_rules_from(sources: &ClaudeSources) -> LoadedRules {
     let mut deny_rules = Vec::new();
     let mut ask_rules = Vec::new();
     let mut allow_rules = Vec::new();
     let mut unusable = false;
 
-    for path in get_settings_paths() {
-        let json = match read_settings(&path) {
-            Ok(Some(json)) => json,
-            Ok(None) => continue,
-            Err(()) => {
-                unusable = true;
-                continue;
-            }
-        };
-        let Some(permissions) = json.get("permissions") else {
-            continue;
-        };
+    fn add(json: &Value, deny: &mut Vec<String>, ask: &mut Vec<String>, allow: &mut Vec<String>) {
+        if let Some(permissions) = json.get("permissions") {
+            append_bash_rules(permissions.get("deny"), deny);
+            append_bash_rules(permissions.get("ask"), ask);
+            append_bash_rules(permissions.get("allow"), allow);
+        }
+    }
 
-        append_bash_rules(permissions.get("deny"), &mut deny_rules);
-        append_bash_rules(permissions.get("ask"), &mut ask_rules);
-        append_bash_rules(permissions.get("allow"), &mut allow_rules);
+    for path in &sources.settings {
+        match read_settings(path) {
+            Ok(Some(json)) => add(&json, &mut deny_rules, &mut ask_rules, &mut allow_rules),
+            Ok(None) => {}
+            Err(()) => unusable = true,
+        }
+    }
+
+    let managed = match &sources.managed_dir {
+        Some(dir) => managed_documents(dir).unwrap_or_else(|()| {
+            unusable = true;
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
+    if managed.iter().any(managed_rules_only) {
+        deny_rules.clear();
+        ask_rules.clear();
+        allow_rules.clear();
+    }
+    for json in &managed {
+        add(json, &mut deny_rules, &mut ask_rules, &mut allow_rules);
+    }
+
+    for path in &sources.unread_policies {
+        if any_present(std::slice::from_ref(path)) {
+            eprintln!(
+                "[bdo] warning: {} holds managed policy bdo does not read; leaving the command to the host",
+                path.display()
+            );
+            unusable = true;
+        }
     }
 
     if unusable {
         allow_rules.clear();
+        ask_rules.clear();
     }
-    (deny_rules, ask_rules, allow_rules)
+    LoadedRules {
+        deny: deny_rules,
+        ask: ask_rules,
+        allow: allow_rules,
+        defer_rewrite: unusable,
+    }
+}
+
+/// Whether a managed settings document turns on
+/// `allowManagedPermissionRulesOnly`. Any value but `false` counts, so a
+/// malformed value cannot make bdo more permissive than the host.
+fn managed_rules_only(json: &Value) -> bool {
+    [
+        json.get("allowManagedPermissionRulesOnly"),
+        json.pointer("/permissions/allowManagedPermissionRulesOnly"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| v != &Value::Bool(false))
+}
+
+/// `managed-settings.json`, then every `*.json` in `managed-settings.d/` in
+/// name order, skipping hidden files, as Claude Code reads them.
+fn managed_documents(dir: &std::path::Path) -> Result<Vec<Value>, ()> {
+    let mut docs: Vec<Value> = read_settings(&dir.join("managed-settings.json"))?
+        .into_iter()
+        .collect();
+    let drop_ins = dir.join("managed-settings.d");
+    match std::fs::symlink_metadata(&drop_ins) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(docs),
+        _ => {}
+    }
+    let unreadable = || {
+        eprintln!(
+            "[bdo] warning: cannot read permissions from {}",
+            drop_ins.display()
+        )
+    };
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&drop_ins).map_err(|_| unreadable())? {
+        let entry = entry.map_err(|_| unreadable())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with('.') && name.ends_with(".json") {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    for file in files {
+        docs.extend(read_settings(&file)?);
+    }
+    Ok(docs)
+}
+
+/// The directory that holds Claude Code's `managed-settings.json`.
+fn claude_managed_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        Some(PathBuf::from("/Library/Application Support/ClaudeCode"))
+    } else if cfg!(windows) {
+        Some(PathBuf::from(r"C:\Program Files\ClaudeCode"))
+    } else if cfg!(unix) {
+        Some(PathBuf::from("/etc/claude-code"))
+    } else {
+        None
+    }
+}
+
+/// Managed policy that Claude Code applies and bdo does not read: the cache
+/// of server-managed settings, on macOS configuration profiles, and under
+/// WSL the Windows managed settings. Windows registry policy is not checked.
+fn claude_unread_policy_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(config) = super::init::resolve_claude_dir() {
+        paths.push(config.join("remote-settings.json"));
+    }
+    if cfg!(target_os = "macos") {
+        paths.extend(managed_preference_plists(std::path::Path::new(
+            "/Library/Managed Preferences",
+        )));
+    }
+    if cfg!(target_os = "linux") {
+        paths.extend(windows_managed_settings(std::path::Path::new(
+            "/mnt/c/Program Files/ClaudeCode",
+        )));
+    }
+    paths
+}
+
+/// The device-level profile and a per-user profile in every subdirectory.
+/// Claude Code takes the user name from the password database; looking in
+/// every subdirectory does not depend on the environment. A directory that
+/// exists but cannot be listed is returned itself, so it counts as present.
+fn managed_preference_plists(profiles: &std::path::Path) -> Vec<PathBuf> {
+    const PLIST: &str = "com.anthropic.claudecode.plist";
+    let mut paths = vec![profiles.join(PLIST)];
+    match std::fs::read_dir(profiles) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => paths.push(profiles.to_path_buf()),
+        Ok(entries) => {
+            for entry in entries {
+                // Other domains' profiles sit beside the subdirectories.
+                match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+                    Ok((kind, path)) if kind.is_dir() || kind.is_symlink() => {
+                        paths.push(path.join(PLIST));
+                    }
+                    Ok(_) => {}
+                    Err(_) => paths.push(profiles.to_path_buf()),
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Under WSL, Claude Code can take its managed settings from the Windows
+/// side (`wslInheritsWindowsSettings`), ahead of `/etc/claude-code`. bdo does
+/// not resolve that choice: any managed file there counts. On Linux outside
+/// WSL the directory does not exist.
+fn windows_managed_settings(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut paths = vec![dir.join("managed-settings.json")];
+    let drop_ins = dir.join("managed-settings.d");
+    match std::fs::read_dir(&drop_ins) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => paths.push(drop_ins),
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if !name.starts_with('.') && name.ends_with(".json") {
+                            paths.push(entry.path());
+                        }
+                    }
+                    Err(_) => paths.push(drop_ins.clone()),
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Whether any of `paths` exists. Anything but a confirmed absence counts.
+fn any_present(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|p| {
+        !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// Extract Bash-scoped patterns from a JSON array and append them to `target`.
@@ -307,9 +528,9 @@ fn get_settings_paths() -> Vec<PathBuf> {
         paths.push(root.join(CLAUDE_DIR).join(SETTINGS_JSON));
         paths.push(root.join(CLAUDE_DIR).join(SETTINGS_LOCAL_JSON));
     }
-    if let Some(home) = dirs::home_dir() {
-        paths.push(home.join(CLAUDE_DIR).join(SETTINGS_JSON));
-        paths.push(home.join(CLAUDE_DIR).join(SETTINGS_LOCAL_JSON));
+    if let Ok(config) = super::init::resolve_claude_dir() {
+        paths.push(config.join(SETTINGS_JSON));
+        paths.push(config.join(SETTINGS_LOCAL_JSON));
     }
 
     paths
@@ -380,7 +601,7 @@ fn global_config(dir: &str, file: &str) -> Result<Option<Value>, ()> {
     read_settings(&dirs::home_dir().ok_or(())?.join(dir).join(file))
 }
 
-fn load_cursor_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
+fn load_cursor_rules() -> LoadedRules {
     let mut deny = Vec::new();
     let mut allow = Vec::new();
     if let Some(perms) = global_config(CURSOR_DIR, "cli-config.json")
@@ -392,7 +613,12 @@ fn load_cursor_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
         append_wrapped_rules(perms.get("deny"), &["Shell("], &mut deny);
         append_wrapped_rules(perms.get("allow"), &["Shell("], &mut allow);
     }
-    (deny, Vec::new(), allow)
+    LoadedRules {
+        deny,
+        ask: Vec::new(),
+        allow,
+        defer_rewrite: false,
+    }
 }
 
 // Gemini honors project `.gemini/settings.json` when the folder is trusted.
@@ -444,28 +670,151 @@ fn gemini_settings() -> (Option<Value>, bool) {
     (global, false)
 }
 
-fn load_gemini_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
+fn load_gemini_rules() -> LoadedRules {
     let mut deny = Vec::new();
     let mut ask = Vec::new();
     let mut allow = Vec::new();
-    let shells = ["run_shell_command(", "ShellTool("];
-    let (settings, unusable) = gemini_settings();
-    // The hook's rewrite puts `BDO_AGENT=gemini bdo` in front of the command, which
-    // the host's blocklist would no longer match, so bdo has to apply it itself.
-    append_wrapped_rules(
-        settings.as_ref().and_then(|j| j.get("excludeTools")),
-        &shells,
-        &mut deny,
-    );
-    if let Some(tools) = settings.as_ref().and_then(|j| j.get("tools")) {
-        append_wrapped_rules(tools.get("exclude"), &shells, &mut deny);
-        append_wrapped_rules(tools.get("allowed"), &shells, &mut allow);
-        append_wrapped_rules(tools.get("confirmationRequired"), &shells, &mut ask);
+    let (settings, mut unusable) = gemini_settings();
+    append_gemini_rules(settings.as_ref(), &mut deny, &mut ask, &mut allow);
+
+    // System settings override the user's and the project's, and system
+    // defaults sit under them. bdo applies their deny and ask lists, but how
+    // Gemini merges the allow lists across levels is not documented, so none
+    // counts while either file exists.
+    let mut documents = vec![settings];
+    if let Ok(global) = global_config(GEMINI_DIR, SETTINGS_JSON) {
+        documents.push(global);
     }
+    for path in gemini_system_files() {
+        match read_settings(&path) {
+            Ok(Some(json)) => {
+                append_gemini_rules(Some(&json), &mut deny, &mut ask, &mut Vec::new());
+                unusable = true;
+                documents.push(Some(json));
+            }
+            Ok(None) => {}
+            Err(()) => unusable = true,
+        }
+    }
+
+    // Policy files hold rules bdo does not evaluate (priorities, regexes);
+    // the host must judge the command as written.
+    let mut policy_dirs = gemini_admin_policy_dirs();
+    if let Some(home) = dirs::home_dir() {
+        policy_dirs.push(home.join(GEMINI_DIR).join("policies"));
+    }
+    if policy_dirs
+        .iter()
+        .any(|dir| holds_policy_files(dir.as_path()))
+        || documents.iter().flatten().any(names_policy_paths)
+    {
+        unusable = true;
+    }
+
     if unusable {
         allow.clear();
+        ask.clear();
     }
-    (deny, ask, allow)
+    LoadedRules {
+        deny,
+        ask,
+        allow,
+        defer_rewrite: unusable,
+    }
+}
+
+fn append_gemini_rules(
+    settings: Option<&Value>,
+    deny: &mut Vec<String>,
+    ask: &mut Vec<String>,
+    allow: &mut Vec<String>,
+) {
+    let shells = ["run_shell_command(", "ShellTool("];
+    // The hook's rewrite puts `BDO_AGENT=gemini bdo` in front of the command, which
+    // the host's blocklist would no longer match, so bdo has to apply it itself.
+    append_wrapped_rules(settings.and_then(|j| j.get("excludeTools")), &shells, deny);
+    if let Some(tools) = settings.and_then(|j| j.get("tools")) {
+        append_wrapped_rules(tools.get("exclude"), &shells, deny);
+        append_wrapped_rules(tools.get("allowed"), &shells, allow);
+        append_wrapped_rules(tools.get("confirmationRequired"), &shells, ask);
+    }
+}
+
+/// The directory of Gemini CLI's system settings and admin policies.
+fn gemini_system_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        Some(PathBuf::from("/Library/Application Support/GeminiCli"))
+    } else if cfg!(windows) {
+        Some(PathBuf::from(r"C:\ProgramData\gemini-cli"))
+    } else if cfg!(unix) {
+        Some(PathBuf::from("/etc/gemini-cli"))
+    } else {
+        None
+    }
+}
+
+/// System settings and system defaults, at the paths Gemini CLI reads,
+/// including its environment overrides.
+fn gemini_system_files() -> Vec<PathBuf> {
+    let override_path = |var: &str| {
+        std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let settings = override_path("GEMINI_CLI_SYSTEM_SETTINGS_PATH")
+        .or_else(|| gemini_system_dir().map(|d| d.join("settings.json")));
+    let defaults = override_path("GEMINI_CLI_SYSTEM_DEFAULTS_PATH")
+        .or_else(|| Some(settings.as_ref()?.parent()?.join("system-defaults.json")));
+    settings.into_iter().chain(defaults).collect()
+}
+
+/// The standard admin policy directory and, when the system settings path is
+/// overridden, a `policies` directory beside it.
+fn gemini_admin_policy_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = gemini_system_dir()
+        .map(|d| d.join("policies"))
+        .into_iter()
+        .collect();
+    if let Some(parent) = std::env::var_os("GEMINI_CLI_SYSTEM_SETTINGS_PATH")
+        .filter(|v| !v.is_empty())
+        .and_then(|v| PathBuf::from(v).parent().map(|p| p.join("policies")))
+    {
+        dirs.push(parent);
+    }
+    dirs
+}
+
+/// Whether `dir` holds a `.toml` policy file. A directory that exists but
+/// cannot be listed counts as holding one.
+fn holds_policy_files(dir: &std::path::Path) -> bool {
+    if let Err(e) = std::fs::symlink_metadata(dir) {
+        return e.kind() != std::io::ErrorKind::NotFound;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    entries.into_iter().any(|entry| {
+        entry.map_or(true, |e| {
+            std::path::Path::new(&e.file_name())
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        })
+    })
+}
+
+/// Whether settings name extra policy files (`policyPaths`,
+/// `adminPolicyPaths`) at any level of the document.
+fn names_policy_paths(json: &Value) -> bool {
+    match json {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            let named = matches!(key.as_str(), "policyPaths" | "adminPolicyPaths")
+                && !matches!(value, Value::Null)
+                && value.as_array().is_none_or(|a| !a.is_empty());
+            named || names_policy_paths(value)
+        }),
+        Value::Array(items) => items.iter().any(names_policy_paths),
+        _ => false,
+    }
 }
 
 /// The project directory Claude Code started in, which it passes to hooks.
@@ -612,6 +961,203 @@ fn split_compound_command(cmd: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A user file allowing all of git, and a managed directory to fill.
+    struct Managed {
+        _temp: tempfile::TempDir,
+        user: PathBuf,
+        dir: PathBuf,
+        unread: Vec<PathBuf>,
+    }
+
+    impl Managed {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().to_path_buf();
+            let user = root.join("user.json");
+            std::fs::write(&user, r#"{"permissions":{"allow":["Bash(git:*)"]}}"#).unwrap();
+            let dir = root.join("ClaudeCode");
+            std::fs::create_dir_all(dir.join("managed-settings.d")).unwrap();
+            Self {
+                _temp: temp,
+                user,
+                dir,
+                unread: Vec::new(),
+            }
+        }
+
+        fn write(&self, name: &str, body: &str) {
+            std::fs::write(self.dir.join(name), body).unwrap();
+        }
+
+        fn verdict(&self, cmd: &str) -> PermissionVerdict {
+            let rules = load_claude_rules_from(&ClaudeSources {
+                settings: vec![self.user.clone()],
+                managed_dir: Some(self.dir.clone()),
+                unread_policies: self.unread.clone(),
+            });
+            rules.verdict(cmd, AllowMatch::Exact, &[])
+        }
+    }
+
+    #[test]
+    fn managed_deny_and_ask_rules_apply() {
+        let m = Managed::new();
+        assert_eq!(m.verdict("git push"), PermissionVerdict::Allow);
+        m.write(
+            "managed-settings.json",
+            r#"{"permissions":{"deny":["Bash(git push:*)"]}}"#,
+        );
+        m.write(
+            "managed-settings.d/20-ask.json",
+            r#"{"permissions":{"ask":["Bash(git commit:*)"]}}"#,
+        );
+        assert_eq!(m.verdict("git push origin"), PermissionVerdict::Deny);
+        assert_eq!(m.verdict("git commit -m x"), PermissionVerdict::Ask);
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Allow);
+    }
+
+    #[test]
+    fn managed_drop_ins_skip_hidden_and_other_files() {
+        let m = Managed::new();
+        let deny = r#"{"permissions":{"deny":["Bash(git status)"]}}"#;
+        m.write("managed-settings.d/.hidden.json", deny);
+        m.write("managed-settings.d/notes.txt", deny);
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Allow);
+        m.write("managed-settings.d/10-deny.json", deny);
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Deny);
+    }
+
+    #[test]
+    fn managed_rules_only_drops_other_allows() {
+        let m = Managed::new();
+        m.write(
+            "managed-settings.d/10-only.json",
+            r#"{"allowManagedPermissionRulesOnly":true}"#,
+        );
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Default);
+        m.write(
+            "managed-settings.json",
+            r#"{"permissions":{"allow":["Bash(git status)"]}}"#,
+        );
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Allow);
+        assert_eq!(m.verdict("git log"), PermissionVerdict::Default);
+    }
+
+    #[test]
+    fn managed_only_ignores_local_ask_and_deny_but_keeps_managed_rules() {
+        let m = Managed::new();
+        std::fs::write(
+            &m.user,
+            r#"{"permissions":{"deny":["Bash(git status)"],"ask":["Bash(git log)"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Deny);
+        assert_eq!(m.verdict("git log"), PermissionVerdict::Ask);
+        m.write("managed-settings.json", r#"{
+            "allowManagedPermissionRulesOnly":true,
+            "permissions":{"allow":["Bash(git status)"],"ask":["Bash(git diff)"],"deny":["Bash(git push)"]}
+        }"#);
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Allow);
+        assert_eq!(m.verdict("git log"), PermissionVerdict::Default);
+        assert_eq!(m.verdict("git diff"), PermissionVerdict::Ask);
+        assert_eq!(m.verdict("git push"), PermissionVerdict::Deny);
+    }
+
+    #[test]
+    fn managed_rules_only_counts_any_value_but_false() {
+        for (value, user_allow_counts) in [
+            ("false", true),
+            ("true", false),
+            ("\"yes\"", false),
+            ("1", false),
+        ] {
+            let m = Managed::new();
+            m.write(
+                "managed-settings.json",
+                &format!(r#"{{"allowManagedPermissionRulesOnly":{value}}}"#),
+            );
+            let expected = if user_allow_counts {
+                PermissionVerdict::Allow
+            } else {
+                PermissionVerdict::Default
+            };
+            assert_eq!(m.verdict("git status"), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn unusable_managed_settings_mean_no_allow_or_ask() {
+        let m = Managed::new();
+        m.write("managed-settings.d/10-bad.json", "{ not json");
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Default);
+
+        // An ask rule must not rewrite either: a deny bdo cannot see would
+        // no longer match the rewritten command.
+        let mut m = Managed::new();
+        m.write(
+            "managed-settings.json",
+            r#"{"permissions":{"ask":["Bash(git push:*)"],"deny":["Bash(git status --ignored)"]}}"#,
+        );
+        assert_eq!(m.verdict("git push"), PermissionVerdict::Ask);
+        let unread = m.dir.join("remote-settings.json");
+        std::fs::write(&unread, "{}").unwrap();
+        m.unread.push(unread);
+        assert_eq!(m.verdict("git status --ignored"), PermissionVerdict::Deny);
+        assert_eq!(m.verdict("git status $X"), PermissionVerdict::Default);
+        assert_eq!(m.verdict("git push"), PermissionVerdict::Default);
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Default);
+    }
+
+    #[test]
+    fn per_user_profiles_are_found_without_the_user_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let profiles = temp.path().join("Managed Preferences");
+        assert!(!any_present(&managed_preference_plists(&profiles)));
+        std::fs::create_dir_all(profiles.join("someone")).unwrap();
+        std::fs::write(profiles.join("com.other.app.plist"), "").unwrap();
+        assert!(!any_present(&managed_preference_plists(&profiles)));
+        std::fs::write(profiles.join("someone/com.anthropic.claudecode.plist"), "").unwrap();
+        assert!(any_present(&managed_preference_plists(&profiles)));
+        std::fs::remove_file(profiles.join("someone/com.anthropic.claudecode.plist")).unwrap();
+        std::fs::write(profiles.join("com.anthropic.claudecode.plist"), "").unwrap();
+        assert!(any_present(&managed_preference_plists(&profiles)));
+    }
+
+    #[test]
+    fn windows_managed_settings_under_wsl_count() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("ClaudeCode");
+        assert!(!any_present(&windows_managed_settings(&dir)));
+        std::fs::create_dir_all(dir.join("managed-settings.d")).unwrap();
+        std::fs::write(dir.join("managed-settings.d/.hidden.json"), "{}").unwrap();
+        std::fs::write(dir.join("managed-settings.d/notes.txt"), "").unwrap();
+        assert!(!any_present(&windows_managed_settings(&dir)));
+        std::fs::write(dir.join("managed-settings.d/10-deny.json"), "{}").unwrap();
+        assert!(any_present(&windows_managed_settings(&dir)));
+        std::fs::remove_file(dir.join("managed-settings.d/10-deny.json")).unwrap();
+        std::fs::write(dir.join("managed-settings.json"), "{}").unwrap();
+        assert!(any_present(&windows_managed_settings(&dir)));
+    }
+
+    #[test]
+    fn absent_managed_sources_change_nothing() {
+        let mut m = Managed::new();
+        std::fs::remove_dir(m.dir.join("managed-settings.d")).unwrap();
+        m.unread.push(m.dir.join("missing.plist"));
+        assert_eq!(m.verdict("git status"), PermissionVerdict::Allow);
+    }
+
+    #[test]
+    fn gemini_policy_paths_are_found_at_any_depth() {
+        let found = |body: &str| names_policy_paths(&serde_json::from_str(body).unwrap());
+        assert!(found(r#"{"policyPaths":["/x"]}"#));
+        assert!(found(r#"{"policy":{"adminPolicyPaths":"/x"}}"#));
+        assert!(!found(r#"{"policyPaths":[]}"#));
+        assert!(!found(
+            r#"{"tools":{"allowed":["run_shell_command(git)"]}}"#
+        ));
+    }
 
     #[test]
     fn test_parse_bash_pattern() {

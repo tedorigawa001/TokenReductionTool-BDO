@@ -104,10 +104,27 @@ fn project_filter_params(project_path: Option<&str>) -> (Option<String>, Option<
     match project_path {
         Some(p) => (
             Some(p.to_string()),
-            Some(format!("{}{}*", p, std::path::MAIN_SEPARATOR)), // changed: GLOB pattern with * wildcard
+            Some(format!("{}{}*", glob_literal(p), std::path::MAIN_SEPARATOR)),
         ),
         None => (None, None),
     }
+}
+
+/// `text` as a literal in an SQLite GLOB pattern: `*`, `?` and `[` each go in
+/// a one-character class. A project at `/w/a*` must not match `/w/abc/…`.
+fn glob_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '*' | '?' | '[' => {
+                out.push('[');
+                out.push(c);
+                out.push(']');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 use super::constants::{BDO_DATA_DIR, HISTORY_DB};
@@ -1137,8 +1154,11 @@ impl Tracker {
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
             let cmd: String = row.get(0)?;
-            // Extract just the command name (e.g. "bdo git status" → "git")
-            Ok(cmd.split_whitespace().nth(1).unwrap_or(&cmd).to_string())
+            // Extract just the command name (e.g. "bdo git status" → "git").
+            // A proxied program may be a full path holding the user's name.
+            Ok(passthrough_tool_label(
+                cmd.split_whitespace().nth(1).unwrap_or(&cmd),
+            ))
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -1232,7 +1252,8 @@ impl Tracker {
             let sav: f64 = row.get(1)?;
             // Telemetry must never include arguments. `rtk_cmd` contains the
             // complete command display string, so retain only the proxied tool.
-            let tool = cmd.split_whitespace().nth(1).unwrap_or(&cmd).to_string();
+            // A proxied program may be a full path holding the user's name.
+            let tool = passthrough_tool_label(cmd.split_whitespace().nth(1).unwrap_or(&cmd));
             Ok((tool, sav))
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
@@ -1714,6 +1735,43 @@ fn passthrough_tool_label(tool: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_glob_treats_wildcards_in_the_path_as_literals() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let (_, glob) = project_filter_params(Some(&format!("{sep}w{sep}a*")));
+        let glob = glob.unwrap();
+        assert_eq!(glob, format!("{sep}w{sep}a[*]{sep}*"));
+
+        let conn = Connection::open_in_memory().unwrap();
+        let matches = |path: String| -> bool {
+            conn.query_row("SELECT ?1 GLOB ?2", params![path, glob], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(matches(format!("{sep}w{sep}a*{sep}src")));
+        assert!(!matches(format!("{sep}w{sep}abc{sep}src")));
+        assert_eq!(glob_literal("a?b[c]"), "a[?]b[[]c]");
+    }
+
+    #[test]
+    fn telemetry_command_names_leave_out_directories() {
+        let tracker = Tracker::new_in_memory().unwrap();
+        for _ in 0..2 {
+            tracker
+                .record(
+                    "x",
+                    "bdo:toml /Users/alice/secret-proj/bin/make all",
+                    100,
+                    90,
+                    1,
+                )
+                .unwrap();
+        }
+        assert_eq!(tracker.top_commands(5).unwrap(), ["make"]);
+        let low = tracker.low_savings_commands(5).unwrap();
+        assert_eq!(low.len(), 1);
+        assert_eq!(low[0].0, "make");
+    }
 
     #[test]
     fn test_passthrough_label_leaves_out_the_directory() {

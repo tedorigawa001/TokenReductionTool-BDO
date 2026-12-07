@@ -8,15 +8,58 @@ use std::path::PathBuf;
 
 /// Default log file location, honoring `BDO_AUDIT_DIR`. Shared by the audit
 /// writer (`hook_cmd::audit_log_inner`) and reader so both resolve the same path.
-pub(crate) fn default_log_path() -> PathBuf {
+///
+/// `None` when there is no home directory. The log is not written to a shared
+/// directory such as `/tmp` instead: another user could create the
+/// directories on its path, and `O_NOFOLLOW` guards only the last component.
+pub(crate) fn default_log_path() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("BDO_AUDIT_DIR") {
-        PathBuf::from(dir).join("hook-audit.log")
-    } else {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        PathBuf::from(home)
-            .join(".local/share/bdo")
-            .join("hook-audit.log")
+        return Some(PathBuf::from(dir).join("hook-audit.log"));
     }
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)?;
+    Some(home.join(".local/share/bdo").join("hook-audit.log"))
+}
+
+/// The audit log grows with every hook call. Only its last part is read.
+const MAX_LOG_READ: u64 = 16 * 1024 * 1024;
+
+/// The text of the log's last [`MAX_LOG_READ`] bytes, from the first whole
+/// line. A regular file only: a FIFO or device at the path is refused, and
+/// opening it does not wait.
+fn read_log_tail(path: &std::path::Path) -> Result<(String, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        anyhow::bail!("{} is not a regular file", path.display());
+    }
+    let len = metadata.len();
+    let cut = len > MAX_LOG_READ;
+    if cut {
+        file.seek(SeekFrom::Start(len - MAX_LOG_READ))?;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LOG_READ).read_to_end(&mut bytes)?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if cut {
+        // Drop the partial line the cut landed in.
+        text = text
+            .split_once('\n')
+            .map_or(String::new(), |(_, rest)| rest.to_string());
+    }
+    Ok((text, cut))
 }
 
 /// A single parsed audit log entry.
@@ -77,7 +120,10 @@ fn entry_instant(timestamp: &str) -> Option<jiff::Timestamp> {
 }
 
 pub fn run(since_days: u64, verbose: u8) -> Result<()> {
-    let log_path = default_log_path();
+    let Some(log_path) = default_log_path() else {
+        println!("No audit log: no home directory (HOME is not set) and BDO_AUDIT_DIR is unset.");
+        return Ok(());
+    };
 
     if !log_path.exists() {
         println!("No audit log found at {}", log_path.display());
@@ -85,8 +131,14 @@ pub fn run(since_days: u64, verbose: u8) -> Result<()> {
         return Ok(());
     }
 
-    let content = std::fs::read_to_string(&log_path)
-        .context(format!("Failed to read {}", log_path.display()))?;
+    let (content, cut) = read_log_tail(&log_path)?;
+    if cut {
+        println!(
+            "(audit log over {} MiB: only its last {} MiB is read)",
+            MAX_LOG_READ / (1024 * 1024),
+            MAX_LOG_READ / (1024 * 1024)
+        );
+    }
 
     let entries: Vec<AuditEntry> = content.lines().filter_map(parse_line).collect();
 

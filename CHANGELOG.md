@@ -5,6 +5,33 @@ All notable changes to Bushido (bdo) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.10] (2026-12-13)
+
+### Fixed
+
+- **`bdo npm test` hides passing tests of `node --test` in TAP output.** Node 22 and
+  older write TAP when their output is not a terminal, and bdo recognized only the spec
+  reporter, so everything passed through. A passing test now goes with its
+  `# Subtest:` line and its YAML block. Failures with their details, `# SKIP` and
+  `# TODO` tests, log lines and the summary stay. On a project with 1,068 tests the
+  output went from 249,908 bytes to 6,130.
+- **npm scripts keep TAP's `...` lines.** The npm filter dropped them as progress
+  indicators, which cut the end off every YAML block, including failure details.
+
+### Changed
+
+- **Agent instructions no longer present `bdo proxy` as an everyday command.** In the
+  usage history, 63% of all tokens went through `bdo proxy`, which turns filtering off;
+  most of that came from Codex, which follows the text in `AGENTS.md`. The instructions
+  for Codex, Claude Code, Copilot, Gemini CLI, Cline, Kilo Code, Windsurf and
+  Antigravity now say that proxy is for rerunning one command whose filtered output left
+  something out. The Codex text also says that plain `bdo` works for any command and
+  shows `bdo read` and `bdo rg`.
+- **`bdo init` updates instructions installed by an older version.** Run it again for
+  your agent (for example `bdo init -g --codex`) to get the new text. For Cline,
+  Windsurf, Kilo Code, Antigravity and Gemini CLI, an unedited older text is replaced
+  and `--uninstall` removes it; a text you edited is left as it is.
+
 ## [0.51.9] (2026-12-07)
 
 ### Security

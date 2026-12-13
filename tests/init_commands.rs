@@ -1362,6 +1362,26 @@ fn settings_it_cannot_read_are_left_alone() {
     }
 }
 
+#[test]
+fn global_summary_reports_the_reference_left_after_migration() {
+    let env = Env::new();
+    let path = "home/.claude/CLAUDE.md";
+    env.write(
+        path,
+        "My notes\n\n<!-- bdo-instructions -->\n@Bushido.md\n<!-- /bdo-instructions -->\n",
+    );
+    for status in ["added", "already present"] {
+        let out = env.bdo(&["init", "-g", "--auto-patch"]);
+        assert_ok(&out);
+        assert!(
+            text(&out).contains(&format!("CLAUDE.md: @Bushido.md reference {status}")),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(env.read(path), "My notes\n\n@Bushido.md\n");
+    }
+}
+
 /// Failing after CLAUDE.md has changed left a half-done install, reported as done.
 #[test]
 fn a_settings_problem_stops_claude_setup_before_it_changes_anything() {

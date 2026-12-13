@@ -1364,6 +1364,12 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   コマンドはそのまま実行する）、`cat`・`head`・`tail` の代わりに `bdo read`、検索は `bdo rg` を例に挙げ、
   `bdo proxy` は「フィルター後の出力に必要なものが欠けていた 1 回の再実行」に限ると書いた。メタコマンドの
   一覧から proxy を外した。
-- **反映**: 既存の利用者は `bdo init -g --codex` を再実行すると `AGENTS.md` のブロックが置き換わる。
+- **ほかのエージェント**: 同じ `bdo proxy <cmd>` の行が Claude（`bdo-awareness.md` と `init.rs` の
+  `BDO_INSTRUCTIONS`）、Copilot（`bdo-awareness.md` と `COPILOT_INSTRUCTIONS`）、Cline・Kilo Code・
+  Windsurf・Antigravity（`rules.md`）にもあった。Claude も履歴では proxy を 12,469 回（1,550 万トークン）
+  使っている。メタコマンドの一覧から外し、「フィルターを切るので削減はゼロ。欠けていたものがあった 1 回の
+  再実行だけに使う」という 2 行に替えた。ルール型の 4 つには「素の `bdo` はどのコマンドにも使える」も足した。
+- **反映**: 既存の利用者は `bdo init -g --codex` を再実行すると `AGENTS.md` のブロックが置き換わる。ほかの
+  エージェントも、それぞれの `bdo init` を再実行すると、内容の違いを見て置き換わる。
 - **残り**: proxy 経由で削減できないもの（`ps -axo` 810 万、`curl` の HTML 590 万、`git show REV:file`
   1,380 万）は別途。効果は次の履歴で確かめる。

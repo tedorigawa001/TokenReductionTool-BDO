@@ -17,8 +17,10 @@ No shell scripts, no `jq` dependency, works on Windows natively.
 bdo gain              # Token savings dashboard for this session
 bdo gain --history    # Per-command history with savings %
 bdo discover          # Scan session history for missed bdo opportunities
-bdo proxy <cmd>       # Run raw (no filtering) but still track it
 ```
+
+`bdo proxy <cmd>` turns filtering off, so it saves no tokens. Use it only to
+rerun one command whose filtered output left out something you need.
 
 ## Installation verification
 

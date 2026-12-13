@@ -225,10 +225,12 @@ bdo wget <url>          # Compact download output (65%)
 bdo gain                # View token savings statistics
 bdo gain --history      # View command history with savings
 bdo discover            # Analyze Claude Code sessions for missed Bushido usage
-bdo proxy <cmd>         # Run command without filtering (for debugging)
 bdo init                # Add Bushido instructions to CLAUDE.md
 bdo init --global       # Add Bushido to ~/.claude/CLAUDE.md
 ```
+
+`bdo proxy <cmd>` turns filtering off, so it saves no tokens. Use it only to
+rerun one command whose filtered output left out something you need.
 
 ## Token Savings Overview
 
@@ -4022,8 +4024,10 @@ kubectl get pods           bdo kubectl pods
 bdo gain              # Token savings dashboard
 bdo gain --history    # Per-command savings history
 bdo discover          # Find missed bdo opportunities
-bdo proxy <cmd>       # Run raw (no filtering) but track usage
 ```
+
+`bdo proxy <cmd>` turns filtering off, so it saves no tokens. Use it only to
+rerun one command whose filtered output left out something you need.
 <!-- /bdo-instructions -->
 "#;
 
@@ -5094,6 +5098,39 @@ mod tests {
         assert!(agents.contains(BDO_BLOCK_START) && agents.contains(BDO_BLOCK_END));
         assert!(agents.contains(BDO_SLIM_CODEX.trim()));
         assert!(!agents.contains('@'), "no @import reference");
+    }
+
+    /// No agent's instructions list `bdo proxy` as an everyday command: each
+    /// says it turns filtering off and is for a rerun.
+    #[test]
+    fn no_agent_instructions_present_proxy_as_a_default() {
+        let texts = [
+            ("claude awareness", BDO_SLIM),
+            ("claude instructions", BDO_INSTRUCTIONS),
+            (
+                "copilot awareness",
+                include_str!("../../hooks/copilot/bdo-awareness.md"),
+            ),
+            ("copilot instructions", COPILOT_INSTRUCTIONS),
+            ("cline", include_str!("../../hooks/cline/rules.md")),
+            ("kilocode", include_str!("../../hooks/kilocode/rules.md")),
+            ("windsurf", include_str!("../../hooks/windsurf/rules.md")),
+            (
+                "antigravity",
+                include_str!("../../hooks/antigravity/rules.md"),
+            ),
+        ];
+        for (name, text) in texts {
+            assert!(
+                text.contains("`bdo proxy <cmd>` turns filtering off, so it saves no tokens."),
+                "{name}"
+            );
+            assert!(text.contains("rerun one command"), "{name}");
+            assert!(
+                !text.contains("bdo proxy <cmd>  "),
+                "{name}: still a listed command"
+            );
+        }
     }
 
     /// Codex follows this text on every command. When it listed `bdo proxy`

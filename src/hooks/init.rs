@@ -1263,21 +1263,28 @@ fn run_default_mode(
     };
 
     // 2. Patch CLAUDE.md (add @Bushido.md, migrate if needed)
-    let migrated = patch_claude_md(&claude_md_path, ctx)?;
+    let patch = patch_claude_md(&claude_md_path, ctx)?;
 
     // 3. Print success message (skip in dry-run)
     if !dry_run {
         println!("\nBushido set up (global).\n");
         println!("  Command:   {}", CLAUDE_HOOK_COMMAND);
-        println!("  Bushido.md:    {} (10 lines)", rtk_md_path.display());
+        println!(
+            "  Bushido.md:    {} ({})",
+            rtk_md_path.display(),
+            global_summary_lines()
+        );
         if let Some(path) = &opencode_plugin_path {
             println!("  OpenCode:  {}", path.display());
         }
-        println!("  CLAUDE.md: @Bushido.md reference added");
+        println!("  CLAUDE.md: {}", reference_status(patch.had_reference));
 
-        if migrated {
-            println!("\n  [ok] Migrated: removed 137-line Bushido block from CLAUDE.md");
-            println!("              replaced with @Bushido.md (10 lines)");
+        if patch.migrated {
+            println!("\n  [ok] Migrated: removed the old Bushido block from CLAUDE.md");
+            println!(
+                "              replaced with @Bushido.md ({})",
+                global_summary_lines()
+            );
         }
     }
 
@@ -2629,8 +2636,28 @@ fn write_rtk_block(
     Ok(action)
 }
 
-/// Patch CLAUDE.md: add @Bushido.md, migrate if old block exists
-fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<bool> {
+/// The size of the text written to Bushido.md, for the setup summary.
+fn global_summary_lines() -> String {
+    format!("{} lines", BDO_SLIM.lines().count())
+}
+
+/// What the setup summary says about the `@Bushido.md` line in CLAUDE.md.
+fn reference_status(had_reference: bool) -> &'static str {
+    if had_reference {
+        "@Bushido.md reference already present"
+    } else {
+        "@Bushido.md reference added"
+    }
+}
+
+struct ClaudeMdPatch {
+    migrated: bool,
+    /// Whether the reference survived removal of any legacy block.
+    had_reference: bool,
+}
+
+/// Patch CLAUDE.md: add @Bushido.md, migrate if old block exists.
+fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<ClaudeMdPatch> {
     let InitContext { verbose, dry_run } = ctx;
     let mut content = if path.exists() {
         fs::read_to_string(path)?
@@ -2667,7 +2694,10 @@ fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<bool> {
                 fs::write(path, content)?;
             }
         }
-        return Ok(migrated);
+        return Ok(ClaudeMdPatch {
+            migrated,
+            had_reference: true,
+        });
     }
 
     // Add @Bushido.md
@@ -2698,7 +2728,10 @@ fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<bool> {
         }
     }
 
-    Ok(migrated)
+    Ok(ClaudeMdPatch {
+        migrated,
+        had_reference: false,
+    })
 }
 
 fn has_rtk_reference(content: &str, refs: &[&str]) -> bool {
@@ -5157,6 +5190,20 @@ mod tests {
         assert!(agents.contains(BDO_BLOCK_START) && agents.contains(BDO_BLOCK_END));
         assert!(agents.contains(BDO_SLIM_CODEX.trim()));
         assert!(!agents.contains('@'), "no @import reference");
+    }
+
+    #[test]
+    fn the_setup_summary_reports_the_real_size_and_reference_state() {
+        assert_eq!(
+            global_summary_lines(),
+            format!("{} lines", BDO_SLIM.lines().count())
+        );
+        assert_ne!(global_summary_lines(), "10 lines");
+        assert_eq!(
+            reference_status(true),
+            "@Bushido.md reference already present"
+        );
+        assert_eq!(reference_status(false), "@Bushido.md reference added");
     }
 
     /// No agent's instructions list `bdo proxy` as an everyday command: each

@@ -1536,6 +1536,9 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
                 Ok(127)
             }
         }
+    } else if !core::raw::is_active() && cmds::js::node_cmd::is_test_run(&args) {
+        // `node --test`: the same filter as `bdo npm test`.
+        cmds::js::node_cmd::run_test(&args, timer)
     } else {
         // No TOML match: original passthrough behaviour (Stdio::inherit, streaming)
         let status = core::utils::resolved_command(&args[0])

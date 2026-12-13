@@ -70,6 +70,17 @@ pub const RULES: &[RtkRule] = &[
         subcmd_savings: &[],
         subcmd_status: &[],
     },
+    // Node's own test runner. `--test` has to come first: after a script
+    // name it is the script's argument, and bdo would not filter it.
+    RtkRule {
+        pattern: r"^node\s+--test(\s|$)",
+        rtk_cmd: "bdo node",
+        rewrite_prefixes: &["node"],
+        category: "Tests",
+        savings_pct: 90.0,
+        subcmd_savings: &[],
+        subcmd_status: &[],
+    },
     RtkRule {
         pattern: r"^npx\s+",
         rtk_cmd: "bdo npx",

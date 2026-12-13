@@ -8,6 +8,7 @@
 - `lint_cmd.rs` is a cross-ecosystem router: detects Python projects and delegates to `mypy_cmd` or `ruff_cmd`
 - `vitest_cmd.rs` uses the `parser/` module for structured output parsing
 - `playwright_cmd.rs` uses the `parser/` module for test result extraction
+- `node_cmd.rs` handles `bdo node --test …` typed directly: the fallback for unknown commands hands it over when `--test` is among Node's own options (before the script, not with `--watch`), and the run goes through `node_test_filter.rs`. Every other use of `node` still runs unchanged. The hook rewrites `node --test …` to it
 - `node_test_filter.rs` hides passing tests of Node's built-in test runner (`node --test`), in the spec reporter's output and in the TAP reporter's (the default of Node 22 and older when the output is not a terminal); `npm_cmd.rs` applies it to every npm script's output. It changes nothing unless the output has the runner's summary (`ℹ tests N`, or `TAP version 13` with `# tests N`), and shows a failed run whole if no test failure explains it
 - `vitest_coverage_filter.rs` is specific to `npm run test:coverage`: on a successful, recognized Vitest coverage run it hides only all-passing file rows, leaving the coverage table, test summary, and diagnostics intact. Failed or unrecognized output gets the same npm filter as any other script
 

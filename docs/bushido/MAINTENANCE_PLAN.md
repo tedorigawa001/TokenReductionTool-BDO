@@ -1373,3 +1373,17 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   エージェントも、それぞれの `bdo init` を再実行すると、内容の違いを見て置き換わる。
 - **残り**: proxy 経由で削減できないもの（`ps -axo` 810 万、`curl` の HTML 590 万、`git show REV:file`
   1,380 万）は別途。効果は次の履歴で確かめる。
+
+### 2026-12-13 — `node --test` の直接実行、`bdo init -g` の表示（履歴の分析から）
+
+- **`node --test` の直接実行**: 履歴では proxy 経由で 480 万トークン。bdo に `node` コマンドはなく、
+  `bdo node --test …` は「知らないコマンド」としてそのまま実行されていた。フォールバックの中で、プログラムが
+  `node` で、Node 自身のオプション（最初の非オプションまたは `--` の手前）に `--test` があり `--watch` がない
+  場合だけ、`npm test` と同じフィルター（`node_test_filter`）に通す。スクリプトの引数の `--test` や、ほかの
+  `node` の使い方は今までどおり。値を別の語で取るオプション（`--require x`）の後ろの `--test` は拾わないが、
+  その場合はフィルターしないだけ。利用者の TOML フィルターが一致すればそちらが先。
+- **フック**: `^node\s+--test(\s|$)` を `bdo node` に書き換えるルールを追加。
+- **`bdo init -g` の表示**: 「Bushido.md (10 lines)」は固定の文字列で、実際は 29 行だった。「@Bushido.md
+  reference added」は、参照がすでにあっても出ていた。実際の行数と、追加したか・すでにあったかを出す。
+- **テスト**: `tests/node_test_direct.rs`（偽の node。4 件のうち、隠す動作の 1 件が修正前に失敗）、
+  `node_cmd.rs` と `init.rs` の単体テスト。実機では Node 24.22 の spec 形式と `--test-reporter=tap` で確認。

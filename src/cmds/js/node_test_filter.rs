@@ -1,4 +1,6 @@
-//! Compacts the output of Node's built-in test runner (`node --test`, spec reporter).
+//! Compacts the output of Node's built-in test runner (`node --test`): the
+//! spec reporter, and the TAP reporter, which Node 22 and older use when
+//! their output is not a terminal.
 
 use crate::core::utils::strip_ansi;
 use lazy_static::lazy_static;
@@ -13,6 +15,17 @@ lazy_static! {
     static ref RESULT: Regex = Regex::new(r"^(\s*)([✔✖]) (.*) \(\d+(?:\.\d+)?ms\)$").unwrap();
     /// A suite header: `▶ name`.
     static ref SUITE: Regex = Regex::new(r"^(\s*)▶ (.+)$").unwrap();
+
+    /// `# tests 12`: the TAP reporter's summary.
+    static ref TAP_SUMMARY: Regex = Regex::new(r"^# tests \d+$").unwrap();
+    static ref TAP_FAIL_COUNT: Regex = Regex::new(r"^# fail (\d+)$").unwrap();
+    /// A test point: `ok 3 - name` or `    not ok 1 - name`.
+    static ref TAP_POINT: Regex = Regex::new(r"^( *)(ok|not ok) \d+(?: - (.*))?$").unwrap();
+    /// `# SKIP` or `# TODO` after the name. Node writes a `#` in a name as `\#`.
+    static ref TAP_DIRECTIVE: Regex = Regex::new(r"(?:^|[^\\]) # (?:SKIP|TODO)\b").unwrap();
+    static ref TAP_SUBTEST: Regex = Regex::new(r"^( *)# Subtest: ").unwrap();
+    /// The plan of a nested group: `    1..4`. The top-level plan has no indent.
+    static ref TAP_PLAN: Regex = Regex::new(r"^( +)1\.\.\d+$").unwrap();
 }
 
 struct SuiteHeader<'a> {
@@ -30,7 +43,7 @@ pub fn compact(output: &str, exit_code: i32) -> Option<String> {
         .map(|line| (line, strip_ansi(line)))
         .collect();
     if !lines.iter().any(|(_, plain)| TESTS_SUMMARY.is_match(plain)) {
-        return None;
+        return compact_tap(&lines, exit_code);
     }
     let a_test_failed = lines.iter().any(|(_, plain)| {
         RESULT.captures(plain).is_some_and(|c| &c[2] == "✖")
@@ -96,9 +109,294 @@ pub fn compact(output: &str, exit_code: i32) -> Option<String> {
     Some(out)
 }
 
+struct TapSubtest {
+    indent: usize,
+    index: usize,
+    kept_after_header: usize,
+    /// The group's plan line, which goes when the group does.
+    plan: Option<usize>,
+}
+
+/// [`compact`] for the TAP reporter. A passing test point goes with its
+/// `# Subtest:` line and its YAML block, which holds only the duration.
+fn compact_tap(lines: &[(&str, String)], exit_code: i32) -> Option<String> {
+    let has = |re: &Regex| lines.iter().any(|(_, plain)| re.is_match(plain));
+    if !lines.iter().any(|(_, plain)| plain == "TAP version 13") || !has(&TAP_SUMMARY) {
+        return None;
+    }
+    let a_test_failed = lines.iter().any(|(_, plain)| {
+        TAP_POINT.captures(plain).is_some_and(|c| &c[2] == "not ok")
+            || TAP_FAIL_COUNT
+                .captures(plain)
+                .is_some_and(|c| c[1].parse::<u64>().map_or(true, |n| n > 0))
+    });
+    if exit_code != 0 && !a_test_failed {
+        return None;
+    }
+
+    let mut kept: Vec<Option<&str>> = Vec::with_capacity(lines.len());
+    let mut kept_count = 0usize;
+    let mut open: Vec<TapSubtest> = Vec::new();
+    let mut hidden = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (line, plain) = &lines[i];
+        i += 1;
+        if let Some(c) = TAP_SUBTEST.captures(plain) {
+            let indent = c[1].len();
+            while open.last().is_some_and(|test| test.indent >= indent) {
+                open.pop();
+            }
+            open.push(TapSubtest {
+                indent,
+                index: kept.len(),
+                kept_after_header: kept_count + 1,
+                plan: None,
+            });
+        } else if let Some(c) = TAP_PLAN.captures(plain) {
+            let indent = c[1].len();
+            if let Some(group) = open.iter_mut().rev().find(|test| test.indent < indent) {
+                // Not counted as kept: a plan alone does not keep its group.
+                group.plan = Some(kept.len());
+                kept.push(Some(line));
+                continue;
+            }
+        } else if let Some(c) = TAP_POINT.captures(plain) {
+            let indent = c[1].len();
+            let passed = &c[2] == "ok" && !c.get(3).is_some_and(|d| TAP_DIRECTIVE.is_match(d.as_str()));
+            while open.last().is_some_and(|test| test.indent > indent) {
+                open.pop();
+            }
+            let header = open.pop_if(|test| test.indent == indent);
+            if passed {
+                // The heading stays if anything inside it is still shown: a
+                // failure, a SKIP or TODO, a log line.
+                if let Some(test) = header.filter(|t| t.kept_after_header == kept_count) {
+                    kept[test.index] = None;
+                    kept_count -= 1;
+                    if let Some(plan) = test.plan {
+                        kept[plan] = None;
+                    }
+                }
+                hidden += 1;
+                kept.push(None);
+                let block = tap_yaml_block_len(lines, i, indent + 2);
+                kept.extend(std::iter::repeat_n(None, block));
+                i += block;
+                continue;
+            }
+        } else if TAP_SUMMARY.is_match(plain) {
+            open.clear();
+        }
+        kept.push(Some(line));
+        kept_count += 1;
+    }
+
+    let mut out = kept.into_iter().flatten().collect::<Vec<_>>().join("\n");
+    if hidden > 0 {
+        out.push_str(&format!("\n[bdo] {hidden} passing tests hidden"));
+    }
+    Some(out)
+}
+
+/// The number of lines of the YAML block (`---` to `...`, both at `indent`)
+/// that starts at `start`, or 0 when there is no complete block there.
+fn tap_yaml_block_len(lines: &[(&str, String)], start: usize, indent: usize) -> usize {
+    let pad = " ".repeat(indent);
+    let is = |index: usize, mark: &str| {
+        lines
+            .get(index)
+            .is_some_and(|(_, plain)| plain.strip_prefix(&pad) == Some(mark))
+    };
+    if !is(start, "---") {
+        return 0;
+    }
+    for (index, (_, plain)) in lines.iter().enumerate().skip(start + 1) {
+        if is(index, "...") {
+            return index - start + 1;
+        }
+        if !plain.is_empty() && !plain.starts_with(&pad) {
+            return 0;
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TAP_PASSING: &str = "\
+TAP version 13
+# Subtest: adds
+ok 1 - adds
+  ---
+  duration_ms: 0.335291
+  type: 'test'
+  ...
+# Subtest: group
+    # Subtest: inner ok
+    ok 1 - inner ok
+      ---
+      duration_ms: 0.05475
+      type: 'test'
+      ...
+    # Subtest: inner two
+    ok 2 - inner two
+      ---
+      duration_ms: 0.05
+      ...
+    1..2
+ok 2 - group
+  ---
+  duration_ms: 0.764541
+  type: 'suite'
+  ...
+1..2
+# tests 3
+# suites 1
+# pass 3
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 54.744167
+";
+
+    const TAP_FAILING: &str = "\
+TAP version 13
+# a log line
+# Subtest: adds
+ok 1 - adds
+  ---
+  duration_ms: 0.335291
+  type: 'test'
+  ...
+# Subtest: group
+    # Subtest: inner ok
+    ok 1 - inner ok
+      ---
+      duration_ms: 0.05475
+      type: 'test'
+      ...
+    # Subtest: inner fail
+    not ok 2 - inner fail
+      ---
+      duration_ms: 0.509584
+      type: 'test'
+      location: '/x/a.test.mjs:6:11'
+      failureType: 'testCodeFailure'
+      error: '1 == 2'
+      code: 'ERR_ASSERTION'
+      stack: |-
+        TestContext.<anonymous> (file:///x/a.test.mjs:6:72)
+      ...
+    1..2
+not ok 2 - group
+  ---
+  duration_ms: 0.764541
+  type: 'test'
+  failureType: 'subtestsFailed'
+  error: '1 subtest failed'
+  ...
+# Subtest: skipped
+ok 3 - skipped # SKIP
+  ---
+  duration_ms: 0.113625
+  ...
+# Subtest: other
+    # Subtest: fine
+    ok 1 - fine
+      ---
+      duration_ms: 0.1
+      ...
+    1..1
+ok 4 - other
+  ---
+  duration_ms: 0.2
+  type: 'suite'
+  ...
+1..4
+# tests 5
+# suites 1
+# pass 2
+# fail 2
+# cancelled 0
+# skipped 1
+# todo 0
+# duration_ms 60.1
+";
+
+    #[test]
+    fn tap_passing_tests_are_hidden_and_the_summary_is_kept() {
+        let out = compact(TAP_PASSING, 0).expect("TAP output");
+        assert_eq!(
+            out,
+            "TAP version 13\n1..2\n# tests 3\n# suites 1\n# pass 3\n# fail 0\n\
+             # cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 54.744167\n\
+             [bdo] 4 passing tests hidden"
+        );
+    }
+
+    #[test]
+    fn tap_failures_keep_their_group_and_details() {
+        let out = compact(TAP_FAILING, 1).expect("TAP output");
+        for kept in [
+            "# a log line",
+            "# Subtest: group\n    # Subtest: inner fail\n    not ok 2 - inner fail\n      ---",
+            "      error: '1 == 2'",
+            "        TestContext.<anonymous> (file:///x/a.test.mjs:6:72)\n      ...\n    1..2\nnot ok 2 - group",
+            "  error: '1 subtest failed'",
+            "# Subtest: skipped\nok 3 - skipped # SKIP\n  ---",
+            "1..4\n# tests 5",
+            "# fail 2",
+            "[bdo] 4 passing tests hidden",
+        ] {
+            assert!(out.contains(kept), "missing {kept:?} in:\n{out}");
+        }
+        for gone in ["adds", "inner ok", "# Subtest: other", "fine", "    1..1", "ok 4 - other"] {
+            assert!(!out.contains(gone), "{gone:?} still in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn tap_a_failed_run_with_no_test_failure_is_not_summarised() {
+        assert_eq!(compact(TAP_PASSING, 1), None);
+    }
+
+    #[test]
+    fn tap_needs_its_version_line_and_summary() {
+        assert_eq!(compact("ok 1 - adds\n# tests 1\n# fail 0\n", 0), None);
+        assert_eq!(compact("TAP version 13\nok 1 - adds\n", 0), None);
+    }
+
+    #[test]
+    fn tap_a_name_with_an_escaped_hash_is_not_a_directive() {
+        let input = "TAP version 13\n# Subtest: a \\# TODO later\nok 1 - a \\# TODO later\n\
+                     # Subtest: b\nok 2 - b # TODO real\n1..2\n# tests 2\n# fail 0\n";
+        let out = compact(input, 0).expect("TAP output");
+        assert!(!out.contains("ok 1"), "{out}");
+        assert!(out.contains("# Subtest: b\nok 2 - b # TODO real"), "{out}");
+    }
+
+    #[test]
+    fn tap_an_unterminated_yaml_block_is_kept() {
+        let input = "TAP version 13\n# Subtest: a\nok 1 - a\n  ---\n  duration_ms: 1\nplain text\n\
+                     1..1\n# tests 1\n# fail 0\n";
+        let out = compact(input, 0).expect("TAP output");
+        assert!(out.contains("  ---\n  duration_ms: 1\nplain text"), "{out}");
+        assert!(!out.contains("ok 1 - a"), "{out}");
+    }
+
+    #[test]
+    fn tap_through_npm_with_other_output_around_it() {
+        let input = format!("> pkg@1.0.0 test\n> node --test\n\n{TAP_PASSING}\n> second\n{TAP_FAILING}done\n");
+        let out = compact(&input, 1).expect("TAP output");
+        assert!(out.starts_with("> pkg@1.0.0 test\n> node --test\n\nTAP version 13\n1..2\n# tests 3"), "{out}");
+        assert_eq!(out.matches("# tests").count(), 2, "{out}");
+        assert!(out.contains("not ok 2 - inner fail"), "{out}");
+        assert!(out.ends_with("done\n[bdo] 8 passing tests hidden"), "{out}");
+    }
 
     const PASSING: &str = "\
 ✔ adds (0.378792ms)

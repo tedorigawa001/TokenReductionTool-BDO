@@ -1334,3 +1334,20 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   - コマンドラインのルール（`--disallowedTools`・`--settings`・`--admin-policy`）と Windows のレジストリは
     見えない。README に書いた。
 - **テスト**: `permissions.rs` の単体テスト 10 件、`tests/hook_managed_settings.rs`（6 件）。
+
+### 2026-12-13 — `node --test` の TAP 出力（履歴の分析から）
+
+- **きっかけ**: 履歴の DB を集計すると、`npm test` が proxy 経由で 1,550 万、フィルター経由でも 680 万トークン
+  （削減 1.4%）で、最大の取りこぼしだった。中身は Node 標準のテストランナー（`node --test`）。
+- **原因**: Node 22 以前は、出力先が端末でないとき TAP 形式（`ok 1 - 名前`、`# Subtest:`、YAML ブロック）で
+  出す。#96 のフィルターは spec 形式（`✔`、`ℹ tests`）しか見ていなかった。加えて npm のフィルターが、
+  10 文字未満で `...` を含む行を進捗表示として捨てており、TAP の YAML ブロックの終端（`  ...`）も消していた
+  （失敗の詳細のブロックも終端を失っていた）。
+- **修正**: `node_test_filter.rs` に TAP を追加。通ったテストは、`ok` の行、その `# Subtest:` の行、所要時間
+  だけの YAML ブロック、中身がすべて通ったグループの計画行（`    1..N`）を隠す。失敗、SKIP・TODO、ログの
+  コメント行、集計は残す。`TAP version 13` と `# tests N` の両方がある出力だけが対象。npm のフィルターは
+  `...` だけの行を残す。
+- **実測**: samuraidash の `npm test`（Node 20.19、1,068 件）で 249,908 → 6,130 バイト（97.5% 減）。
+  修正前のフィルターでは 243,532 バイト（2.5% 減）だった。
+- **残り**: `bdo proxy` は設計上フィルターしないので、Codex が `bdo proxy npm test` と打つ限り効かない
+  （次の PR で Codex 向けの指示を直す）。`node --test` を直接打った場合（`bdo node` はない）も対象外。

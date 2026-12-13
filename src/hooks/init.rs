@@ -225,10 +225,12 @@ bdo wget <url>          # Compact download output (65%)
 bdo gain                # View token savings statistics
 bdo gain --history      # View command history with savings
 bdo discover            # Analyze Claude Code sessions for missed Bushido usage
-bdo proxy <cmd>         # Run command without filtering (for debugging)
 bdo init                # Add Bushido instructions to CLAUDE.md
 bdo init --global       # Add Bushido to ~/.claude/CLAUDE.md
 ```
+
+`bdo proxy <cmd>` turns filtering off, so it saves no tokens. Use it only to
+rerun one command whose filtered output left out something you need.
 
 ## Token Savings Overview
 
@@ -1547,6 +1549,45 @@ fn line_ending(text: &str) -> &'static str {
     }
 }
 
+// The four pre-72b5ddf templates differed only in their first line.
+fn legacy_rules(rules: &str) -> String {
+    let heading = rules.lines().next().unwrap_or_default();
+    format!("{heading}\n\n{}", include_str!("legacy/rules-body.md"))
+}
+
+// Match complete lines only: even an addition to the last line is a user edit.
+fn template_range(text: &str, template: &str) -> Option<std::ops::Range<usize>> {
+    let lf = template.trim_end().replace("\r\n", "\n");
+    for body in [&lf, &lf.replace('\n', "\r\n")] {
+        for (start, _) in text.match_indices(body) {
+            let end = start + body.len();
+            let tail = &text[end..];
+            if (start == 0 || text[..start].ends_with('\n'))
+                && (tail.is_empty() || tail.starts_with('\n') || tail.starts_with("\r\n"))
+            {
+                return Some(start..end);
+            }
+        }
+    }
+    None
+}
+
+fn updated_rules(existing: &str, rules: &str) -> Option<String> {
+    if !rules_installed(existing, rules) {
+        return Some(append_rules(existing, rules));
+    }
+    let range = template_range(existing, &legacy_rules(rules))?;
+    Some(replace_template(existing, range, rules))
+}
+
+fn replace_template(existing: &str, range: std::ops::Range<usize>, body: &str) -> String {
+    let newline = line_ending(&existing[range.clone()]);
+    let body = body.trim_end().replace("\r\n", "\n").replace('\n', newline);
+    let mut updated = existing.to_owned();
+    updated.replace_range(range, &body);
+    updated
+}
+
 /// The user's rules followed by bdo's, in the file's own line endings.
 fn append_rules(existing: &str, rules: &str) -> String {
     let kept = existing.trim_end();
@@ -1563,7 +1604,9 @@ fn remove_appended_rules(path: &Path, rules: &str, ctx: InitContext) -> Result<b
     if !rules_installed(&existing, rules) {
         return Ok(false);
     }
-    let Some(start) = existing.find(rules.trim()) else {
+    let Some(range) = template_range(&existing, rules)
+        .or_else(|| template_range(&existing, &legacy_rules(rules)))
+    else {
         eprintln!(
             "[warn] {} holds an edited copy of bdo's rules. Remove them by hand.",
             path.display()
@@ -1574,7 +1617,13 @@ fn remove_appended_rules(path: &Path, rules: &str, ctx: InitContext) -> Result<b
         println!("[dry-run] would remove bdo rules from {}", path.display());
         return Ok(true);
     }
-    let before = &existing[..start];
+    let kept = without_template(&existing, range);
+    write_or_remove_if_empty(path, &kept)?;
+    Ok(true)
+}
+
+fn without_template(existing: &str, range: std::ops::Range<usize>) -> String {
+    let before = &existing[..range.start];
     // Installation adds a blank separator after the user's last line. Remove
     // just that separator, not the user's indentation or other whitespace.
     let before = if before.ends_with("\r\n\r\n") {
@@ -1584,12 +1633,12 @@ fn remove_appended_rules(path: &Path, rules: &str, ctx: InitContext) -> Result<b
     } else {
         before
     };
-    let after = &existing[start + rules.trim().len()..];
-    let own_trailing = &rules[rules.trim_end().len()..];
-    let after = after.strip_prefix(own_trailing).unwrap_or(after);
-    let kept = format!("{before}{after}");
-    write_or_remove_if_empty(path, &kept)?;
-    Ok(true)
+    let after = &existing[range.end..];
+    let after = after
+        .strip_prefix("\r\n")
+        .or_else(|| after.strip_prefix('\n'))
+        .unwrap_or(after);
+    format!("{before}{after}")
 }
 
 /// Even a file under bdo's own name may hold user rules. Remove only the
@@ -1661,13 +1710,7 @@ fn run_cline_mode(ctx: InitContext) -> Result<()> {
     ensure_project_path_safe(Path::new("."), &rules_path)?;
 
     let existing = read_if_exists(&rules_path)?;
-    if rules_installed(&existing, CLINE_RULES) {
-        if !dry_run {
-            println!("\nbdo already configured for Cline in this project.\n");
-            println!("  Rules: .clinerules (already present)");
-        }
-    } else {
-        let new_content = append_rules(&existing, CLINE_RULES);
+    if let Some(new_content) = updated_rules(&existing, CLINE_RULES) {
         if dry_run {
             println!(
                 "[dry-run] would write .clinerules: {}",
@@ -1686,6 +1729,9 @@ fn run_cline_mode(ctx: InitContext) -> Result<()> {
             println!("\nBushido configured for Cline.\n");
             println!("  Rules: .clinerules (installed)");
         }
+    } else if !dry_run {
+        println!("\nbdo already configured for Cline in this project.\n");
+        println!("  Rules: .clinerules (already present)");
     }
     if !dry_run {
         println!("  Cline will now use bdo commands for token savings.");
@@ -1703,13 +1749,7 @@ fn run_windsurf_mode(ctx: InitContext) -> Result<()> {
     ensure_project_path_safe(Path::new("."), &rules_path)?;
 
     let existing = read_if_exists(&rules_path)?;
-    if rules_installed(&existing, WINDSURF_RULES) {
-        if !dry_run {
-            println!("\nbdo already configured for Windsurf in this project.\n");
-            println!("  Rules: .windsurfrules (already present)");
-        }
-    } else {
-        let new_content = append_rules(&existing, WINDSURF_RULES);
+    if let Some(new_content) = updated_rules(&existing, WINDSURF_RULES) {
         if dry_run {
             println!(
                 "[dry-run] would write .windsurfrules: {}",
@@ -1728,6 +1768,9 @@ fn run_windsurf_mode(ctx: InitContext) -> Result<()> {
             println!("\nBushido configured for Windsurf Cascade.\n");
             println!("  Rules: .windsurfrules (installed)");
         }
+    } else if !dry_run {
+        println!("\nbdo already configured for Windsurf in this project.\n");
+        println!("  Rules: .windsurfrules (already present)");
     }
     if !dry_run {
         println!("  Cascade will now use bdo commands for token savings.");
@@ -1753,13 +1796,7 @@ fn run_kilocode_mode_at(base_dir: &Path, ctx: InitContext) -> Result<()> {
     ensure_project_path_safe(base_dir, &rules_path)?;
 
     let existing = read_if_exists(&rules_path)?;
-    if rules_installed(&existing, KILOCODE_RULES) {
-        if !dry_run {
-            println!("\nbdo already configured for Kilo Code in this project.\n");
-            println!("  Rules: .kilocode/rules/bdo-rules.md (already present)");
-        }
-    } else {
-        let new_content = append_rules(&existing, KILOCODE_RULES);
+    if let Some(new_content) = updated_rules(&existing, KILOCODE_RULES) {
         if dry_run {
             println!(
                 "[dry-run] would write {}: (and create parent dir if missing)",
@@ -1781,6 +1818,9 @@ fn run_kilocode_mode_at(base_dir: &Path, ctx: InitContext) -> Result<()> {
             println!("\nBushido configured for Kilo Code.\n");
             println!("  Rules: .kilocode/rules/bdo-rules.md (installed)");
         }
+    } else if !dry_run {
+        println!("\nbdo already configured for Kilo Code in this project.\n");
+        println!("  Rules: .kilocode/rules/bdo-rules.md (already present)");
     }
     if dry_run {
         print_dry_run_footer();
@@ -1808,13 +1848,7 @@ fn run_antigravity_mode_at(base_dir: &Path, ctx: InitContext) -> Result<()> {
     ensure_project_path_safe(base_dir, &rules_path)?;
 
     let existing = read_if_exists(&rules_path)?;
-    if rules_installed(&existing, ANTIGRAVITY_RULES) {
-        if !dry_run {
-            println!("\nbdo already configured for Antigravity in this project.\n");
-            println!("  Rules: .agents/rules/antigravity-bdo-rules.md (already present)");
-        }
-    } else {
-        let new_content = append_rules(&existing, ANTIGRAVITY_RULES);
+    if let Some(new_content) = updated_rules(&existing, ANTIGRAVITY_RULES) {
         if dry_run {
             println!(
                 "[dry-run] would write {}: (and create parent dir if missing)",
@@ -1835,6 +1869,9 @@ fn run_antigravity_mode_at(base_dir: &Path, ctx: InitContext) -> Result<()> {
             println!("\nBushido configured for Google Antigravity.\n");
             println!("  Rules: .agents/rules/antigravity-bdo-rules.md (installed)");
         }
+    } else if !dry_run {
+        println!("\nbdo already configured for Antigravity in this project.\n");
+        println!("  Rules: .agents/rules/antigravity-bdo-rules.md (already present)");
     }
     if dry_run {
         print_dry_run_footer();
@@ -3689,11 +3726,14 @@ pub fn run_gemini(
     // 2. Install GEMINI.md (Bushido awareness for Gemini)
     if !hook_only {
         let gemini_md_path = gemini_dir.join(GEMINI_MD);
-        // A marked block, as the user's own rules may be in this file. A file that
-        // is exactly bdo's text was written whole by an earlier version.
-        let block = gemini_block();
-        if read_if_exists(&gemini_md_path)?.trim() == BDO_SLIM.trim() {
-            write_if_changed(&gemini_md_path, &block, GEMINI_MD, ctx)?;
+        let block = gemini_block(BDO_SLIM);
+        let existing = read_if_exists(&gemini_md_path)?;
+        if let Some(updated) = migrate_gemini(&existing, Some(&block)) {
+            write_if_changed(&gemini_md_path, &updated, GEMINI_MD, ctx)?;
+        } else if existing.contains(BDO_BLOCK_START) || rules_installed(&existing, BDO_SLIM) {
+            eprintln!(
+                "[warn] Leaving edited or incomplete bdo instructions in GEMINI.md unchanged."
+            );
         } else {
             write_rtk_block(
                 &gemini_md_path,
@@ -3721,11 +3761,32 @@ pub fn run_gemini(
     Ok(())
 }
 
-fn gemini_block() -> String {
-    format!(
-        "{BDO_BLOCK_START} -->\n{}\n{BDO_BLOCK_END}\n",
-        BDO_SLIM.trim()
-    )
+// Older versions wrote unmarked instructions. A later init may have
+// appended a marked copy after them. Only claim known, unedited templates.
+fn migrate_gemini(existing: &str, replacement: Option<&str>) -> Option<String> {
+    const LEGACY: &str = include_str!("legacy/gemini.md");
+    let templates = [LEGACY, BDO_SLIM];
+    let unmarked = |text: &str| templates.iter().find_map(|body| template_range(text, body));
+    let update = |text: &str, range| match replacement {
+        Some(block) => replace_template(text, range, block),
+        None => without_template(text, range),
+    };
+
+    if existing.contains(BDO_BLOCK_START) {
+        let marked = templates
+            .iter()
+            .find_map(|body| template_range(existing, &gemini_block(body)))?;
+        let rest = without_template(existing, marked.clone());
+        if let Some(legacy) = unmarked(&rest) {
+            return Some(update(&rest, legacy));
+        }
+        return Some(update(existing, marked));
+    }
+    Some(update(existing, unmarked(existing)?))
+}
+
+fn gemini_block(body: &str) -> String {
+    format!("{BDO_BLOCK_START} -->\n{}\n{BDO_BLOCK_END}\n", body.trim())
 }
 
 /// Patch ~/.gemini/settings.json with the BeforeTool hook
@@ -3933,20 +3994,20 @@ fn uninstall_gemini(ctx: InitContext) -> Result<Vec<String>> {
         }
     }
 
-    // Take bdo's part out of GEMINI.md. The rest of the file is the user's. A file
-    // that is exactly bdo's text was written whole by an earlier version.
     let gemini_md = gemini_dir.join(GEMINI_MD);
-    if read_if_exists(&gemini_md)?.trim() == BDO_SLIM.trim() {
+    let existing = read_if_exists(&gemini_md)?;
+    if let Some(kept) = migrate_gemini(&existing, None) {
         if dry_run {
-            println!("[dry-run] would remove GEMINI.md: {}", gemini_md.display());
+            println!(
+                "[dry-run] would remove bdo instructions from {}",
+                gemini_md.display()
+            );
         } else {
-            // nosemgrep: filesystem-deletion -- the file holds only bdo's own text.
-            fs::remove_file(&gemini_md)
-                .with_context(|| format!("Failed to remove {}", gemini_md.display()))?;
+            write_or_remove_if_empty(&gemini_md, &kept)?;
         }
         removed.push(format!("GEMINI.md: {}", gemini_md.display()));
-    } else if remove_block_from_file(&gemini_md, ctx)? {
-        removed.push("GEMINI.md: removed bdo-instructions block".to_string());
+    } else if existing.contains(BDO_BLOCK_START) || rules_installed(&existing, BDO_SLIM) {
+        eprintln!("[warn] Leaving edited or incomplete bdo instructions in GEMINI.md unchanged.");
     }
 
     // Remove hook from settings.json
@@ -4022,8 +4083,10 @@ kubectl get pods           bdo kubectl pods
 bdo gain              # Token savings dashboard
 bdo gain --history    # Per-command savings history
 bdo discover          # Find missed bdo opportunities
-bdo proxy <cmd>       # Run raw (no filtering) but track usage
 ```
+
+`bdo proxy <cmd>` turns filtering off, so it saves no tokens. Use it only to
+rerun one command whose filtered output left out something you need.
 <!-- /bdo-instructions -->
 "#;
 
@@ -5094,6 +5157,70 @@ mod tests {
         assert!(agents.contains(BDO_BLOCK_START) && agents.contains(BDO_BLOCK_END));
         assert!(agents.contains(BDO_SLIM_CODEX.trim()));
         assert!(!agents.contains('@'), "no @import reference");
+    }
+
+    /// No agent's instructions list `bdo proxy` as an everyday command: each
+    /// says it turns filtering off and is for a rerun.
+    #[test]
+    fn no_agent_instructions_present_proxy_as_a_default() {
+        let texts = [
+            ("claude awareness", BDO_SLIM),
+            ("claude instructions", BDO_INSTRUCTIONS),
+            (
+                "copilot awareness",
+                include_str!("../../hooks/copilot/bdo-awareness.md"),
+            ),
+            ("copilot instructions", COPILOT_INSTRUCTIONS),
+            ("cline", include_str!("../../hooks/cline/rules.md")),
+            ("kilocode", include_str!("../../hooks/kilocode/rules.md")),
+            ("windsurf", include_str!("../../hooks/windsurf/rules.md")),
+            (
+                "antigravity",
+                include_str!("../../hooks/antigravity/rules.md"),
+            ),
+        ];
+        for (name, text) in texts {
+            assert!(
+                text.contains("`bdo proxy <cmd>` turns filtering off, so it saves no tokens."),
+                "{name}"
+            );
+            assert!(text.contains("rerun one command"), "{name}");
+            assert!(
+                !text.contains("bdo proxy <cmd>  "),
+                "{name}: still a listed command"
+            );
+        }
+    }
+
+    /// Codex follows this text on every command. When it listed `bdo proxy`
+    /// as just another command, Codex ran most commands through it unfiltered.
+    #[test]
+    fn codex_instructions_keep_proxy_for_reruns_and_replace_the_old_block() {
+        assert!(BDO_SLIM_CODEX.contains("Do not reach for `bdo proxy` by default"));
+        assert!(BDO_SLIM_CODEX.contains("Prefix every shell command with plain `bdo`"));
+
+        let temp = TempDir::new().unwrap();
+        let agents_md = temp.path().join("AGENTS.md");
+        let old_line = "bdo proxy <cmd>     # Run raw command without filtering";
+        fs::write(
+            &agents_md,
+            format!("# Mine\n\n{BDO_BLOCK_START} -->\n## Meta Commands\n{old_line}\n{BDO_BLOCK_END}\n\nkeep this\n"),
+        )
+        .unwrap();
+        run_codex_mode_with_paths(
+            agents_md.clone(),
+            temp.path().join("Bushido.md"),
+            true,
+            InitContext::default(),
+        )
+        .unwrap();
+        let agents = fs::read_to_string(&agents_md).unwrap();
+        assert!(!agents.contains(old_line), "{agents}");
+        assert!(agents.contains(BDO_SLIM_CODEX.trim()), "{agents}");
+        assert!(
+            agents.starts_with("# Mine\n") && agents.contains("keep this"),
+            "{agents}"
+        );
     }
 
     #[test]

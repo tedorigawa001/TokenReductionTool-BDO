@@ -1334,3 +1334,42 @@ Grok Build（xAI の CLI、1.0.92 で確認）は `~/.claude/settings.json` と 
   - コマンドラインのルール（`--disallowedTools`・`--settings`・`--admin-policy`）と Windows のレジストリは
     見えない。README に書いた。
 - **テスト**: `permissions.rs` の単体テスト 10 件、`tests/hook_managed_settings.rs`（6 件）。
+
+### 2026-12-13 — `node --test` の TAP 出力（履歴の分析から）
+
+- **きっかけ**: 履歴の DB を集計すると、`npm test` が proxy 経由で 1,550 万、フィルター経由でも 680 万トークン
+  （削減 1.4%）で、最大の取りこぼしだった。中身は Node 標準のテストランナー（`node --test`）。
+- **原因**: Node 22 以前は、出力先が端末でないとき TAP 形式（`ok 1 - 名前`、`# Subtest:`、YAML ブロック）で
+  出す。#96 のフィルターは spec 形式（`✔`、`ℹ tests`）しか見ていなかった。加えて npm のフィルターが、
+  10 文字未満で `...` を含む行を進捗表示として捨てており、TAP の YAML ブロックの終端（`  ...`）も消していた
+  （失敗の詳細のブロックも終端を失っていた）。
+- **修正**: `node_test_filter.rs` に TAP を追加。通ったテストは、`ok` の行、その `# Subtest:` の行、所要時間
+  だけの YAML ブロック、中身がすべて通ったグループの計画行（`    1..N`）を隠す。失敗、SKIP・TODO、ログの
+  コメント行、集計は残す。`TAP version 13` と `# tests N` の両方がある出力だけが対象。npm のフィルターは
+  `...` だけの行を残す。
+- **実測**: samuraidash の `npm test`（Node 20.19、1,068 件）で 249,908 → 6,130 バイト（97.5% 減）。
+  修正前のフィルターでは 243,532 バイト（2.5% 減）だった。
+- **残り**: `bdo proxy` は設計上フィルターしないので、Codex が `bdo proxy npm test` と打つ限り効かない
+  （次の PR で Codex 向けの指示を直す）。`node --test` を直接打った場合（`bdo node` はない）も対象外。
+
+### 2026-12-13 — Codex が `bdo proxy` を常用する（履歴の分析から）
+
+- **きっかけ**: 履歴の入力トークン 1 億 3,500 万のうち 63%（9,110 万）が `bdo proxy` 経由で、削減はゼロ。
+  その 8 割（7,530 万）が Codex。12 月は Codex の入力 4,900 万に対して削減 340 万（約 7%）。同じ月の
+  Claude は約 69%。`rg`（フィルターなら 90.9% 減）、`cat`・`head`・`tail`（69.5% 減）、`npm test` まで
+  proxy で実行していた。
+- **原因**: Codex にはフックがなく、`AGENTS.md` の指示だけで動く。指示は「常に `bdo` を付ける」と、
+  メタコマンドとしての `bdo proxy <cmd>`（フィルターなしで実行）を並べていただけだった。
+- **修正**: `hooks/codex/bdo-awareness.md` を書き直した。素の `bdo` はどのコマンドにも使えること（知らない
+  コマンドはそのまま実行する）、`cat`・`head`・`tail` の代わりに `bdo read`、検索は `bdo rg` を例に挙げ、
+  `bdo proxy` は「フィルター後の出力に必要なものが欠けていた 1 回の再実行」に限ると書いた。メタコマンドの
+  一覧から proxy を外した。
+- **ほかのエージェント**: 同じ `bdo proxy <cmd>` の行が Claude（`bdo-awareness.md` と `init.rs` の
+  `BDO_INSTRUCTIONS`）、Copilot（`bdo-awareness.md` と `COPILOT_INSTRUCTIONS`）、Cline・Kilo Code・
+  Windsurf・Antigravity（`rules.md`）にもあった。Claude も履歴では proxy を 12,469 回（1,550 万トークン）
+  使っている。メタコマンドの一覧から外し、「フィルターを切るので削減はゼロ。欠けていたものがあった 1 回の
+  再実行だけに使う」という 2 行に替えた。ルール型の 4 つには「素の `bdo` はどのコマンドにも使える」も足した。
+- **反映**: 既存の利用者は `bdo init -g --codex` を再実行すると `AGENTS.md` のブロックが置き換わる。ほかの
+  エージェントも、それぞれの `bdo init` を再実行すると、内容の違いを見て置き換わる。
+- **残り**: proxy 経由で削減できないもの（`ps -axo` 810 万、`curl` の HTML 590 万、`git show REV:file`
+  1,380 万）は別途。効果は次の履歴で確かめる。

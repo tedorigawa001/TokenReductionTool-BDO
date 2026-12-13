@@ -4,7 +4,9 @@
 
 ## Rule
 
-Always prefix shell commands with `bdo` to minimize token consumption.
+Always prefix shell commands with plain `bdo` to minimize token consumption.
+It works for any command: bdo filters the commands it knows and runs the rest
+unchanged.
 
 Examples:
 
@@ -24,8 +26,10 @@ bdo gh pr list
 bdo gain              # Show token savings
 bdo gain --history    # Command history with savings
 bdo discover          # Find missed Bushido opportunities
-bdo proxy <cmd>       # Run raw (no filtering, for debugging)
 ```
+
+`bdo proxy <cmd>` turns filtering off, so it saves no tokens. Use it only to
+rerun one command whose filtered output left out something you need.
 
 ## Why
 

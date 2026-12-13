@@ -128,8 +128,12 @@ fn filter_npm_output(output: &str) -> String {
         if line.trim_start().starts_with("npm notice") {
             continue;
         }
-        // Skip progress indicators
-        if line.contains("⸩") || line.contains("⸨") || line.contains("...") && line.len() < 10 {
+        // Skip progress indicators. A line of only `...` ends a YAML block
+        // in TAP output (`node --test`), so it stays.
+        if line.contains("⸩")
+            || line.contains("⸨")
+            || line.contains("...") && line.len() < 10 && line.trim() != "..."
+        {
             continue;
         }
         // Skip empty lines
@@ -150,6 +154,42 @@ fn filter_npm_output(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tap_output_of_node_test_is_compacted_through_npm() {
+        let output = "\
+> pkg@1.0.0 test
+> node --test
+
+TAP version 13
+# Subtest: adds
+ok 1 - adds
+  ---
+  duration_ms: 0.3
+  ...
+# Subtest: breaks
+not ok 2 - breaks
+  ---
+  duration_ms: 0.5
+  error: '1 == 2'
+  ...
+1..2
+# tests 2
+# pass 1
+# fail 1
+";
+        assert_eq!(
+            filter_npm_output_for_run(output, 1),
+            "> node --test\nTAP version 13\n# Subtest: breaks\nnot ok 2 - breaks\n  ---\n  \
+             duration_ms: 0.5\n  error: '1 == 2'\n  ...\n1..2\n# tests 2\n# pass 1\n# fail 1\n\
+             [bdo] 1 passing tests hidden"
+        );
+    }
+
+    #[test]
+    fn short_progress_lines_are_still_dropped() {
+        assert_eq!(filter_npm_output("wait...\ndone\n"), "done");
+    }
 
     #[test]
     fn test_filter_npm_output() {

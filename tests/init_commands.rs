@@ -880,10 +880,8 @@ fn cursor_uninstall_says_how_to_remove_an_earlier_claude_setup() {
     assert!(!env.exists("home/.claude/Bushido.md"));
 }
 
-/// A file in CRLF stays in CRLF, down to its last line.
-#[test]
-fn rules_files_keep_their_line_endings() {
-    for (install, path) in [
+fn legacy_rules_cases() -> [(Vec<&'static str>, &'static str); 4] {
+    [
         (vec!["init", "--agent", "cline"], "proj/.clinerules"),
         (
             vec!["init", "-g", "--agent", "windsurf"],
@@ -897,7 +895,72 @@ fn rules_files_keep_their_line_endings() {
             vec!["init", "--agent", "antigravity"],
             "proj/.agents/rules/antigravity-bdo-rules.md",
         ),
-    ] {
+    ]
+}
+
+fn legacy_rules(current: &str) -> String {
+    let heading = current.lines().next().unwrap();
+    format!(
+        "{heading}\n\n{}",
+        include_str!("../src/hooks/legacy/rules-body.md")
+    )
+}
+
+#[test]
+fn legacy_rules_upgrade_in_place() {
+    for (install, path) in legacy_rules_cases() {
+        let env = Env::new();
+        assert_ok(&env.bdo(&install));
+        let current = env.read(path);
+        let old = legacy_rules(&current);
+        for newline in ["\n", "\r\n"] {
+            let wrap = |body: &str| format!("  Mine  \n\n{body}  After\n").replace('\n', newline);
+            env.write(path, &wrap(&old));
+            assert_ok(&env.bdo(&[install.as_slice(), &["--dry-run"]].concat()));
+            assert_eq!(env.read(path), wrap(&old));
+            for _ in 0..2 {
+                assert_ok(&env.bdo(&install));
+                assert_eq!(env.read(path), wrap(&current), "{path}");
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_rules_uninstall_only_removes_unedited_templates() {
+    for (install, path) in legacy_rules_cases() {
+        let env = Env::new();
+        assert_ok(&env.bdo(&install));
+        let current = env.read(path);
+        let old = legacy_rules(&current);
+        let uninstall = [install.as_slice(), &["--uninstall"]].concat();
+        for body in [&old, &current] {
+            for edited in [
+                body.replace("Token-optimized", "Custom"),
+                format!("{} extra", body.trim_end()),
+            ] {
+                env.write(path, &edited);
+                assert_ok(&env.bdo(&install));
+                assert_ok(&env.bdo(&uninstall));
+                assert_eq!(env.read(path), edited, "{path}");
+            }
+            let mixed = format!("  Mine  \n\n{body}  After\n").replace('\n', "\r\n");
+            env.write(path, &mixed);
+            assert_ok(&env.bdo(&[uninstall.as_slice(), &["--dry-run"]].concat()));
+            assert_eq!(env.read(path), mixed);
+            assert_ok(&env.bdo(&uninstall));
+            assert_eq!(env.read(path), "  Mine  \r\n  After\r\n", "{path}");
+            env.write(path, body);
+            assert_ok(&env.bdo(&uninstall));
+            assert!(!env.exists(path), "{path}");
+        }
+    }
+}
+
+/// A file in CRLF stays in CRLF, down to its last line.
+#[test]
+fn rules_files_keep_their_line_endings() {
+    for (install, path) in legacy_rules_cases() {
         let uninstall = [install.as_slice(), &["--uninstall"]].concat();
         for mine in [
             "# Mine\r\n",
@@ -1041,6 +1104,55 @@ fn gemini_keeps_hooks_that_merely_mention_bdo() {
 
     assert_ok(&env.bdo(&["init", "--gemini", "-g", "--uninstall"]));
     assert_eq!(env.json("home/.gemini/settings.json"), settings);
+}
+
+#[test]
+fn gemini_legacy_instructions_do_not_duplicate_or_survive_uninstall() {
+    let path = "home/.gemini/GEMINI.md";
+    let install = ["init", "--gemini", "-g", "--auto-patch"];
+    let uninstall = ["init", "--gemini", "-g", "--uninstall"];
+    let old = include_str!("../src/hooks/legacy/gemini.md");
+    let env = Env::new();
+    assert_ok(&env.bdo(&install));
+    let marked = env.read(path);
+    for original in [old.to_owned(), format!("{old}\n{marked}")] {
+        for mine in ["", "  My instructions  \n\n"] {
+            let input = format!("{mine}{original}");
+            env.write(path, &input);
+            assert_ok(&env.bdo(&[install.as_slice(), &["--dry-run"]].concat()));
+            assert_eq!(env.read(path), input);
+            for _ in 0..2 {
+                assert_ok(&env.bdo(&install));
+                assert_eq!(env.read(path), format!("{mine}{marked}"));
+            }
+            env.write(path, &input);
+            assert_ok(&env.bdo(&uninstall));
+            if mine.is_empty() {
+                assert!(!env.exists(path));
+            } else {
+                assert_eq!(env.read(path), "  My instructions  \n");
+            }
+        }
+    }
+}
+
+#[test]
+fn gemini_keeps_user_edits_to_instructions() {
+    let path = "home/.gemini/GEMINI.md";
+    let install = ["init", "--gemini", "-g", "--auto-patch"];
+    let env = Env::new();
+    assert_ok(&env.bdo(&install));
+    for body in [
+        include_str!("../src/hooks/legacy/gemini.md"),
+        &env.read(path),
+    ] {
+        let edited = body.replace("Token-optimized", "Custom");
+        env.write(path, &edited);
+        assert_ok(&env.bdo(&install));
+        assert_eq!(env.read(path), edited);
+        assert_ok(&env.bdo(&["init", "--gemini", "-g", "--uninstall"]));
+        assert_eq!(env.read(path), edited);
+    }
 }
 
 const GEMINI_SETTINGS: &str = "home/.gemini/settings.json";

@@ -5096,6 +5096,37 @@ mod tests {
         assert!(!agents.contains('@'), "no @import reference");
     }
 
+    /// Codex follows this text on every command. When it listed `bdo proxy`
+    /// as just another command, Codex ran most commands through it unfiltered.
+    #[test]
+    fn codex_instructions_keep_proxy_for_reruns_and_replace_the_old_block() {
+        assert!(BDO_SLIM_CODEX.contains("Do not reach for `bdo proxy` by default"));
+        assert!(BDO_SLIM_CODEX.contains("Prefix every shell command with plain `bdo`"));
+
+        let temp = TempDir::new().unwrap();
+        let agents_md = temp.path().join("AGENTS.md");
+        let old_line = "bdo proxy <cmd>     # Run raw command without filtering";
+        fs::write(
+            &agents_md,
+            format!("# Mine\n\n{BDO_BLOCK_START} -->\n## Meta Commands\n{old_line}\n{BDO_BLOCK_END}\n\nkeep this\n"),
+        )
+        .unwrap();
+        run_codex_mode_with_paths(
+            agents_md.clone(),
+            temp.path().join("Bushido.md"),
+            true,
+            InitContext::default(),
+        )
+        .unwrap();
+        let agents = fs::read_to_string(&agents_md).unwrap();
+        assert!(!agents.contains(old_line), "{agents}");
+        assert!(agents.contains(BDO_SLIM_CODEX.trim()), "{agents}");
+        assert!(
+            agents.starts_with("# Mine\n") && agents.contains("keep this"),
+            "{agents}"
+        );
+    }
+
     #[test]
     fn test_resolve_codex_dir_prefers_codex_home_and_ignores_empty_value() {
         let codex_home = PathBuf::from("/tmp/custom-codex-home");

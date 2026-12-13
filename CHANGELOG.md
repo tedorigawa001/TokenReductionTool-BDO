@@ -5,6 +5,21 @@ All notable changes to Bushido (bdo) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.11] (2026-12-13)
+
+### Fixed
+
+- **`bdo node --test` hides passing tests.** bdo has no `node` command, so a test run
+  typed directly passed through whole. It now goes through the filter that
+  `bdo npm test` uses, for the spec and the TAP reporter, when `--test` is among Node's
+  own options. Failures, the summary, Node's stderr and the exit code are kept. Output
+  over 10 MiB, watch mode (`--watch`), `--raw`, a `--test` that belongs to a script and
+  every other use of `node` run unchanged. The hook rewrites `node --test …` to
+  `bdo node --test …`.
+- **`bdo init -g` reports what it did.** It printed "Bushido.md (10 lines)" for a
+  29-line file and "@Bushido.md reference added" when the reference was already there.
+  It now prints the real line count, and "added" or "already present".
+
 ## [0.51.10] (2026-12-13)
 
 ### Fixed
